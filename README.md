@@ -4,7 +4,7 @@ Deterministic **Model Context Protocol (MCP) tool-schema cross-client compatibil
 
 Prevents two common MCP production regressions on every pull request:
 1. **Silent Client Schema Rejections:** Audits `tools/list` JSON Schemas simultaneously against `mcp-2026-core`, `anthropic-claude`, `openai-strict`, and `google-gemini` function-compiler constraints (catching cyclic `$ref`, unresolved pointers, root `oneOf`/`anyOf`, missing `items` on arrays, Gemini-incompatible `patternProperties`, and OpenAI strict-mode `additionalProperties: false` / `required` invariants).
-2. **Context-Window Token Bloat:** Measures deterministic BPE-calibrated prompt token footprints per tool and across the entire MCP server against a committed `.mcp-budget.json` lockfile, failing PRs that exceed `maxTotalTokens`, `maxToolTokens`, or `maxGrowthPercent`.
+2. **Context-Window Token Bloat:** Measures deterministic Deterministic subword-heuristic prompt token footprints per tool and across the entire MCP server against a committed `.mcp-budget.json` lockfile, failing PRs that exceed `maxTotalTokens`, `maxToolTokens`, or `maxGrowthPercent`.
 
 ## Installation
 

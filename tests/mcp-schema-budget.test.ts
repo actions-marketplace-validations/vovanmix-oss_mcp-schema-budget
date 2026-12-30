@@ -1,14 +1,24 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { validateSarifLog } from 'ci-report-kit';
 import { describe, expect, it } from 'vitest';
+import { runCli } from '../src/cli.js';
 import {
   budgetReportToSarif,
   checkSchemaBudget,
   createBudgetLockfile,
   defineAuditedMcpTool,
+  diffBudgetLockfile,
   extractToolsFromPayload,
   formatMarkdownPrReport,
+  measureToolTokens,
   type McpToolDefinition,
 } from '../src/index.js';
+
+const execFileAsync = promisify(execFile);
 
 describe('mcp-schema-budget — cross-client dialect validation & token budgets', () => {
   it('catches recursive $ref cycles, root oneOf, missing array items, and Gemini patternProperties', () => {
@@ -18,15 +28,19 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
         description: '',
         inputSchema: {
           type: 'object',
+          additionalProperties: false,
           oneOf: [{ required: ['a'] }, { required: ['b'] }],
           $defs: {
             Node: {
               type: 'object',
+              additionalProperties: false,
+              required: ['child'],
               properties: {
                 child: { $ref: '#/$defs/Node' },
               },
             },
           },
+          required: ['tree', 'tags', 'dynamicMap'],
           properties: {
             tree: { $ref: '#/$defs/Node' },
             tags: { type: 'array' },
@@ -42,8 +56,9 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
     const report = checkSchemaBudget(brokenTools);
     expect(report.passed).toBe(false);
     const ruleIds = report.dialectIssues.map((i) => i.ruleId);
-    expect(ruleIds).toContain('MSB001'); // invalid name
+    expect(ruleIds).toContain('MSB001'); // invalid MCP name (!)
     expect(ruleIds).toContain('MSB005'); // root oneOf
+    expect(ruleIds).toContain('MSB102'); // Gemini $ref
     expect(ruleIds).toContain('MSB104'); // cyclic $ref
     expect(ruleIds).toContain('MSB008'); // array missing items
     expect(ruleIds).toContain('MSB201'); // Gemini patternProperties
@@ -52,8 +67,73 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
     expect(validateSarifLog(sarif).valid).toBe(true);
   });
 
-  it('tracks deterministic lockfile token deltas, enforces growth caps, and supports Standard Schema v1', () => {
-    const v1Tool = defineAuditedMcpTool({
+  it('fails checkSchemaBudget when targeting openai-strict or google-gemini on dialect-incompatible schemas and allows dotted MCP 2026 names in mcp-2026-core', () => {
+    const dottedMcpTool: McpToolDefinition = {
+      name: 'github.list_pull_requests',
+      description: 'List pull requests',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          repo: { type: 'string', description: 'Repository slug' },
+        },
+      },
+    };
+
+    // Valid under pure mcp-2026-core
+    const mcpOnly = checkSchemaBudget([dottedMcpTool], { targetDialects: ['mcp-2026-core'] });
+    expect(mcpOnly.passed).toBe(true);
+
+    // Fails under openai-strict due to dotted name (MSB304), missing additionalProperties: false (MSB301), and optional property omitted from required (MSB302)
+    const openAiCheck = checkSchemaBudget([dottedMcpTool], { targetDialects: ['openai-strict'] });
+    expect(openAiCheck.passed).toBe(false);
+    const openAiRules = openAiCheck.dialectIssues.filter((d) => d.severity === 'error').map((d) => d.ruleId);
+    expect(openAiRules).toContain('MSB301');
+    expect(openAiRules).toContain('MSB302');
+    expect(openAiRules).toContain('MSB304');
+
+    // Fails under google-gemini when $ref or map additionalProperties are used, or when outputSchema is invalid
+    const geminiBad: McpToolDefinition = {
+      name: 'gemini_bad',
+      description: 'Uses local $ref and invalid outputSchema',
+      inputSchema: {
+        type: 'object',
+        $defs: { Filter: { type: 'string' } },
+        properties: {
+          f: { $ref: '#/$defs/Filter' },
+          bag: { type: 'object', additionalProperties: { type: 'string' }, description: 'Map bag' },
+        },
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          arr: { type: 'array' },
+        },
+      },
+    };
+    const geminiCheck = checkSchemaBudget([geminiBad], { targetDialects: ['mcp-2026-core', 'google-gemini'] });
+    expect(geminiCheck.passed).toBe(false);
+    const gemRules = geminiCheck.dialectIssues.filter((d) => d.severity === 'error').map((d) => d.ruleId);
+    expect(gemRules).toContain('MSB102');
+    expect(gemRules).toContain('MSB203');
+    expect(gemRules).toContain('MSB008'); // from outputSchema
+  });
+
+  it('tracks key-order-invariant lockfile hashes, rejects StandardSchemaV1-only validators without jsonSchema, and handles circular objects cleanly', () => {
+    // Rejects StandardSchemaV1 validator lacking jsonSchema.input (e.g. Zod v3.24 without JSON Schema adapter)
+    expect(() =>
+      defineAuditedMcpTool({
+        name: 'zod3_tool',
+        inputSchema: {
+          '~standard': {
+            version: 1,
+            vendor: 'zod',
+            validate: (v: unknown) => ({ value: v }),
+          },
+        } as unknown as Record<string, unknown>,
+      }),
+    ).toThrow(TypeError);
+
+    const v1ToolA = defineAuditedMcpTool({
       name: 'search_issues',
       description: 'Search repository issues by state and query string.',
       inputSchema: {
@@ -75,13 +155,35 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
       },
     });
 
-    const baseline = createBudgetLockfile([v1Tool]);
-    expect(baseline.totalTokens).toBeGreaterThan(25);
+    // Identical schema with reversed object property & top-level key insertion order
+    const v1ToolReordered: McpToolDefinition = {
+      name: 'search_issues',
+      description: 'Search repository issues by state and query string.',
+      inputSchema: {
+        properties: {
+          state: { description: 'Issue state filter', enum: ['open', 'closed'], type: 'string' },
+          query: { description: 'Search query keywords', type: 'string' },
+        },
+        required: ['query', 'state'],
+        additionalProperties: false,
+        type: 'object',
+      },
+    };
+
+    const lockA = createBudgetLockfile([v1ToolA]);
+    const lockB = createBudgetLockfile([v1ToolReordered]);
+    expect(lockA.tools['search_issues']?.schemaHash).toBe(lockB.tools['search_issues']?.schemaHash);
+    expect(diffBudgetLockfile(lockA, lockB).entries[0]?.status).toBe('unchanged');
+
+    // Circular JS object throws clean TypeError
+    const cyc: Record<string, unknown> = { type: 'object' };
+    cyc['self'] = cyc;
+    expect(() => measureToolTokens({ name: 'cyc', inputSchema: cyc })).toThrow(TypeError);
 
     const bloatedPayload = {
       result: {
         tools: [
-          v1Tool,
+          v1ToolA,
           {
             name: 'bloated_admin_tool',
             description: ' '.repeat(10) + 'Massive tool description '.repeat(30),
@@ -99,7 +201,11 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
     };
 
     const extracted = extractToolsFromPayload(bloatedPayload);
-    const check = checkSchemaBudget(extracted, { maxGrowthPercent: 15, maxTotalTokens: baseline.totalTokens + 20 }, baseline);
+    const check = checkSchemaBudget(
+      extracted,
+      { maxGrowthPercent: 15, maxTotalTokens: lockA.totalTokens + 20 },
+      lockA,
+    );
     expect(check.passed).toBe(false);
     expect(check.diff?.deltaTokens).toBeGreaterThan(100);
     expect(check.budgetViolations.map((v) => v.ruleId)).toContain('MSB502');
@@ -108,5 +214,47 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
     const md = formatMarkdownPrReport(check);
     expect(md).toContain('MCP Schema & Token Budget Report — FAILED');
     expect(md).toContain('`bloated_admin_tool`');
+  });
+
+  it('executes CLI with flags before positional file, rejects NaN numeric flags, and works via symlinked bin', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'msb-cli-'));
+    try {
+      const toolsFile = join(dir, 'tools.json');
+      await writeFile(
+        toolsFile,
+        JSON.stringify({
+          tools: [
+            {
+              name: 'get_time',
+              description: 'Get current UTC time.',
+              inputSchema: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['tz'],
+                properties: {
+                  tz: { type: 'string', description: 'IANA timezone' },
+                },
+              },
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      // Flags preceding <tools.json>
+      expect(await runCli(['check', '--format', 'json', toolsFile])).toBe(0);
+      // Invalid numeric budget flag must fail (not silently become NaN)
+      expect(await runCli(['check', toolsFile, '--max-total', 'notanumber'])).toBe(1);
+      expect(await runCli(['check', toolsFile, '--dialects', 'bogus-dialect'])).toBe(1);
+
+      const symlinkBin = join(dir, 'mcp-schema-budget-bin');
+      await symlink(resolve('dist/cli.js'), symlinkBin);
+      const { stdout } = await execFileAsync(process.execPath, [symlinkBin, 'check', '--format', 'json', toolsFile]);
+      const parsed = JSON.parse(stdout) as { passed: boolean; toolCount: number };
+      expect(parsed.passed).toBe(true);
+      expect(parsed.toolCount).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
