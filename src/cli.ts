@@ -11,6 +11,7 @@ import {
   createBudgetLockfile,
   extractToolsFromPayload,
   formatMarkdownPrReport,
+  validateBudgetLockfile,
 } from './budget.js';
 import { ALL_DIALECTS } from './dialects.js';
 import type { BudgetLockfile, BudgetPolicy, ClientDialect } from './types.js';
@@ -173,7 +174,7 @@ export async function runCli(argv: string[]): Promise<number> {
     let baseline: BudgetLockfile | undefined;
     const baselinePath = flags.get('--baseline');
     if (baselinePath) {
-      baseline = JSON.parse(await readFile(baselinePath, 'utf8')) as BudgetLockfile;
+      baseline = validateBudgetLockfile(JSON.parse(await readFile(baselinePath, 'utf8')));
     }
 
     const report = checkSchemaBudget(tools, policy, baseline);

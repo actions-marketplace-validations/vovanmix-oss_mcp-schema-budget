@@ -274,6 +274,97 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
     ).toThrow(TypeError);
   });
 
+  it('supports callable-function StandardJSONSchemaV1 validators (ArkType v3+), strictOpenAi normalization, full OpenAI/Claude/Gemini dialect rules, outputSchema isolation, and circular+baseline safety', async () => {
+    const callableArkTypeMock = Object.assign(
+      (data: unknown) => data,
+      {
+        '~standard': {
+          version: 1 as const,
+          vendor: 'arktype',
+          jsonSchema: {
+            input: () => ({
+              type: 'object',
+              properties: {
+                city: { type: 'string', description: 'City name' },
+                days: { type: 'integer', description: 'Forecast days' },
+              },
+              required: ['city'],
+            }),
+          },
+        },
+      },
+    );
+
+    const strictTool = defineAuditedMcpTool({
+      name: 'get_forecast',
+      description: 'Fetch weather forecast',
+      inputSchema: callableArkTypeMock,
+      strictOpenAi: true,
+      outputSchema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' } },
+      },
+    });
+    const strictCheck = checkSchemaBudget([strictTool]);
+    expect(strictCheck.passed).toBe(true);
+    expect(strictCheck.dialectIssues).toEqual([]);
+
+    const baseLock = createBudgetLockfile([strictTool]);
+    const cyc: Record<string, unknown> = { type: 'object', additionalProperties: false, properties: {} };
+    (cyc['properties'] as Record<string, unknown>)['self'] = cyc;
+    const cycWithBase = checkSchemaBudget([{ name: 'get_forecast', description: 'cyclic', inputSchema: cyc }], {}, baseLock);
+    expect(cycWithBase.passed).toBe(false);
+    expect(cycWithBase.dialectIssues.map((d) => d.ruleId)).toContain('MSB104');
+
+    const dialectViolator: McpToolDefinition = {
+      name: '9bad.name',
+      description: 'Violates Claude/Gemini/OpenAI names and strict keywords',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['x', 'refProp'],
+        $defs: {
+          Target: { type: 'string', description: 'Target' },
+          UnreferencedBroken: {
+            type: 'object',
+            properties: { u: { type: 'string', description: 'Unref' } },
+          },
+        },
+        properties: {
+          x: {
+            type: 'string',
+            description: 'Constrained string',
+            minLength: 2,
+            pattern: '^[a-z]+$',
+            nullable: true,
+          },
+          refProp: {
+            $ref: '#/$defs/Target',
+            description: 'Sibling keyword next to $ref',
+          },
+        },
+        dependentRequired: { x: [] },
+      },
+    };
+    const dvReport = checkSchemaBudget([dialectViolator]);
+    const dvRules = new Set(dvReport.dialectIssues.map((d) => d.ruleId));
+    expect(dvRules.has('MSB204')).toBe(true);
+    expect(dvRules.has('MSB402')).toBe(true);
+    expect(dvRules.has('MSB303')).toBe(true);
+    expect(dvRules.has('MSB305')).toBe(true);
+    expect(dvRules.has('MSB301')).toBe(true);
+    expect(dvRules.has('MSB403')).toBe(true);
+
+    const dir = await mkdtemp(join(tmpdir(), 'msb-bad-base-'));
+    try {
+      const toolsFile = join(dir, 'tools.json');
+      await writeFile(toolsFile, JSON.stringify({ tools: [strictTool] }), 'utf8');
+      expect(await runCli(['check', toolsFile, '--baseline', toolsFile])).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('executes CLI with flags before positional file, rejects NaN numeric flags, and works via symlinked bin', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'msb-cli-'));
     try {
