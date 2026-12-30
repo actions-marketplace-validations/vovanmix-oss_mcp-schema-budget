@@ -22,7 +22,7 @@ Usage:
   mcp-schema-budget snapshot <tools.json> [-o .mcp-budget.json]
 `;
 
-const VALUE_FLAGS = new Set([
+const CHECK_VALUE_FLAGS = new Set([
   '-o',
   '--output',
   '--baseline',
@@ -35,9 +35,51 @@ const VALUE_FLAGS = new Set([
   '--dialects',
   '--format',
 ]);
+const SNAPSHOT_VALUE_FLAGS = new Set(['-o', '--output']);
 
 const VALID_FORMATS = new Set(['markdown', 'json', 'sarif', 'junit']);
 const VALID_DIALECTS = new Set<string>(ALL_DIALECTS);
+
+function normalizeArgv(args: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const arg of args) {
+    if (arg.startsWith('--') && arg.includes('=')) {
+      const eq = arg.indexOf('=');
+      out.push(arg.slice(0, eq), arg.slice(eq + 1));
+    } else if (arg.startsWith('-o=')) {
+      out.push('-o', arg.slice(3));
+    } else {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+
+function parseCommandArgs(
+  rawArgs: readonly string[],
+  allowedValueFlags: ReadonlySet<string>,
+): { positional: string[]; flags: Map<string, string> } {
+  const args = normalizeArgv(rawArgs);
+  const positional: string[] = [];
+  const flags = new Map<string, string>();
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg.startsWith('-')) {
+      if (!allowedValueFlags.has(arg)) {
+        throw new Error(`Unknown or unsupported flag "${arg}". Run with --help for usage.`);
+      }
+      if (i + 1 >= args.length || !args[i + 1]!) {
+        throw new Error(`Flag ${arg} requires a non-empty value`);
+      }
+      flags.set(arg, args[++i]!);
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  return { positional, flags };
+}
 
 function parseNonNegativeInt(raw: string, flagName: string): number {
   if (!/^\d+$/.test(raw.trim())) {
@@ -65,33 +107,20 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   const cmd = argv[0];
-  const args = argv.slice(1);
-  const positional = args.filter((a, idx) => {
-    if (a.startsWith('-')) return false;
-    const prev = idx > 0 ? args[idx - 1]! : '';
-    return !VALUE_FLAGS.has(prev);
-  });
-  const target = positional[0];
 
   try {
     if (cmd !== 'check' && cmd !== 'snapshot') {
       throw new Error(`Unknown command "${String(cmd)}". Run with --help for usage.`);
     }
-    if (!target) throw new Error(`${cmd} requires a <tools.json> file path`);
 
-    const getFlag = (name: string): string | undefined => {
-      const idx = args.indexOf(name);
-      if (idx === -1) return undefined;
-      const val = args[idx + 1];
-      if (val === undefined || val.startsWith('-')) {
-        throw new Error(`Flag ${name} requires a value`);
-      }
-      return val;
-    };
+    const allowedFlags = cmd === 'check' ? CHECK_VALUE_FLAGS : SNAPSHOT_VALUE_FLAGS;
+    const { positional, flags } = parseCommandArgs(argv.slice(1), allowedFlags);
+    const target = positional[0];
+    if (!target) throw new Error(`${cmd} requires a <tools.json> file path`);
 
     const raw = await readFile(target, 'utf8');
     const tools = extractToolsFromPayload(JSON.parse(raw));
-    const outPath = getFlag('-o') ?? getFlag('--output');
+    const outPath = flags.get('-o') ?? flags.get('--output');
 
     if (cmd === 'snapshot') {
       const lock = createBudgetLockfile(tools);
@@ -104,22 +133,22 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     const policy: BudgetPolicy = {};
-    const maxTotal = getFlag('--max-total');
+    const maxTotal = flags.get('--max-total');
     if (maxTotal !== undefined) policy.maxTotalTokens = parseNonNegativeInt(maxTotal, '--max-total');
-    const maxTool = getFlag('--max-tool');
+    const maxTool = flags.get('--max-tool');
     if (maxTool !== undefined) policy.maxToolTokens = parseNonNegativeInt(maxTool, '--max-tool');
-    const maxCount = getFlag('--max-count');
+    const maxCount = flags.get('--max-count');
     if (maxCount !== undefined) policy.maxToolCount = parseNonNegativeInt(maxCount, '--max-count');
-    const maxDepth = getFlag('--max-depth');
+    const maxDepth = flags.get('--max-depth');
     if (maxDepth !== undefined) policy.maxSchemaDepth = parseNonNegativeInt(maxDepth, '--max-depth');
-    const maxGrowthTokens = getFlag('--max-growth-tokens');
+    const maxGrowthTokens = flags.get('--max-growth-tokens');
     if (maxGrowthTokens !== undefined) {
       policy.maxGrowthTokens = parseNonNegativeInt(maxGrowthTokens, '--max-growth-tokens');
     }
-    const maxGrowthPct = getFlag('--max-growth-pct');
+    const maxGrowthPct = flags.get('--max-growth-pct');
     if (maxGrowthPct !== undefined) policy.maxGrowthPercent = parseNonNegativeFloat(maxGrowthPct, '--max-growth-pct');
 
-    const dialectsRaw = getFlag('--dialects');
+    const dialectsRaw = flags.get('--dialects');
     if (dialectsRaw !== undefined) {
       const parsedDialects = dialectsRaw
         .split(',')
@@ -136,13 +165,13 @@ export async function runCli(argv: string[]): Promise<number> {
       policy.targetDialects = parsedDialects as ClientDialect[];
     }
 
-    const format = getFlag('--format') ?? 'markdown';
+    const format = flags.get('--format') ?? 'markdown';
     if (!VALID_FORMATS.has(format)) {
       throw new Error(`Invalid --format "${format}"; expected markdown, json, sarif, or junit`);
     }
 
     let baseline: BudgetLockfile | undefined;
-    const baselinePath = getFlag('--baseline');
+    const baselinePath = flags.get('--baseline');
     if (baselinePath) {
       baseline = JSON.parse(await readFile(baselinePath, 'utf8')) as BudgetLockfile;
     }

@@ -150,9 +150,28 @@ export function checkSchemaBudget(
   const dialects = policy.targetDialects ?? ALL_DIALECTS;
   const requireDescriptions = policy.requireDescriptions ?? true;
 
-  const measuredTools = tools.map(measureToolTokens);
-  const totalTokens = measuredTools.reduce((acc, t) => acc + t.totalTokens, 0);
   const dialectIssues = tools.flatMap((t) => validateToolDialects(t, dialects, requireDescriptions));
+  const measuredTools = tools.map((t) => {
+    try {
+      return measureToolTokens(t);
+    } catch (err) {
+      if (err instanceof TypeError && dialectIssues.some((d) => d.toolName === t.name && d.ruleId === 'MSB104')) {
+        return {
+          name: t.name,
+          nameTokens: 1,
+          descriptionTokens: 0,
+          inputSchemaTokens: 0,
+          outputSchemaTokens: 0,
+          framingOverheadTokens: 12,
+          totalTokens: 13,
+          propertyCount: 0,
+          maxDepth: 0,
+        };
+      }
+      throw err;
+    }
+  });
+  const totalTokens = measuredTools.reduce((acc, t) => acc + t.totalTokens, 0);
   const budgetViolations: BudgetAuditReport['budgetViolations'] = [];
 
   const seenNames = new Set<string>();

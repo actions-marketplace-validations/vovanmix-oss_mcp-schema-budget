@@ -7,18 +7,35 @@ export const ALL_DIALECTS: readonly ClientDialect[] = [
   'google-gemini',
 ];
 
-// Official MCP 2025-06-18 / 2026-07-28 tool name guidance: 1..128 chars, [A-Za-z0-9_.-]
 const MCP_TOOL_NAME_RE = /^[A-Za-z0-9_.-]{1,128}$/;
-// OpenAI function-calling strict name constraint: 1..64 chars, [A-Za-z0-9_-] (no dots)
 const OPENAI_TOOL_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-/**
- * Audits an MCP tool definition against cross-client JSON Schema dialect constraints:
- * - `mcp-2026-core`: valid MCP tool name (`1..128` chars, `[A-Za-z0-9_.-]`), root `type: "object"`, resolvable non-cyclic `$ref`, valid `outputSchema`
- * - `openai-strict`: tool name `^[A-Za-z0-9_-]{1,64}$`, every object node sets `additionalProperties: false`, every property in `required`, no `oneOf`
- * - `google-gemini`: rejects `patternProperties`, `$ref` (un-inlined or external), non-false `additionalProperties` map schemas, empty `enum`
- * - `anthropic-claude`: flags top-level `oneOf`/`anyOf`/`allOf` on root `inputSchema` and deeply nested (>5) combinators
- */
+function hasJsonType(node: Record<string, unknown>, expected: string): boolean {
+  const t = node['type'];
+  return t === expected || (Array.isArray(t) && t.includes(expected));
+}
+
+function encodeJsonPointerToken(token: string): string {
+  return token.replace(/~/g, '~0').replace(/\//g, '~1');
+}
+
+function resolveJsonPointer(root: Record<string, unknown>, pointer: string): Record<string, unknown> | undefined {
+  if (pointer === '#') return root;
+  if (!pointer.startsWith('#/')) return undefined;
+  const parts = pointer
+    .slice(2)
+    .split('/')
+    .map((seg) => seg.replace(/~1/g, '/').replace(/~0/g, '~'));
+  let curr: unknown = root;
+  for (const part of parts) {
+    if (!isPlainObj(curr) || !Object.hasOwn(curr, part)) {
+      return undefined;
+    }
+    curr = curr[part];
+  }
+  return isPlainObj(curr) ? curr : undefined;
+}
+
 export function validateToolDialects(
   tool: McpToolDefinition,
   dialects: readonly ClientDialect[] = ALL_DIALECTS,
@@ -126,10 +143,11 @@ export function validateToolDialects(
       activeObjects.add(node);
 
       try {
-        // 1. $ref resolution and cycle detection
+        // 1. $ref resolution and cycle detection (supports '#' root pointer and RFC 6901 ~0/~1 escaping)
         if (typeof node['$ref'] === 'string') {
           const ref = node['$ref'];
-          if (!ref.startsWith('#/')) {
+          const isLocalPointer = ref === '#' || ref.startsWith('#/');
+          if (!isLocalPointer) {
             if (enabled.has('google-gemini') || enabled.has('mcp-2026-core')) {
               issues.push({
                 ruleId: 'MSB101',
@@ -154,7 +172,7 @@ export function validateToolDialects(
             });
           }
 
-          const target = defs.get(ref);
+          const target = defs.get(ref) ?? resolveJsonPointer(schemaRoot, ref);
           if (!target) {
             if (enabled.has('mcp-2026-core')) {
               issues.push({
@@ -169,7 +187,7 @@ export function validateToolDialects(
             return;
           }
 
-          if (visitingRefs.has(ref)) {
+          if (visitingRefs.has(ref) || activeObjects.has(target)) {
             issues.push({
               ruleId: 'MSB104',
               dialect: 'mcp-2026-core',
@@ -231,8 +249,8 @@ export function validateToolDialects(
           });
         }
 
-        // 3. Object strictness checks
-        const isObjectNode = node['type'] === 'object' || isPlainObj(node['properties']);
+        // 3. Object strictness checks (including nullable object types `type: ["object", "null"]`)
+        const isObjectNode = hasJsonType(node, 'object') || isPlainObj(node['properties']);
         if (isObjectNode) {
           const props = isPlainObj(node['properties']) ? node['properties'] : {};
           const propNames = Object.keys(props);
@@ -243,7 +261,7 @@ export function validateToolDialects(
 
           if (enabled.has('mcp-2026-core')) {
             for (const r of reqList) {
-              if (!(r in props)) {
+              if (!Object.hasOwn(props, r)) {
                 issues.push({
                   ruleId: 'MSB006',
                   dialect: 'mcp-2026-core',
@@ -303,19 +321,29 @@ export function validateToolDialects(
           }
         }
 
-        // 4. Array items check
-        if (node['type'] === 'array') {
-          if (node['items'] === undefined && node['prefixItems'] === undefined) {
+        // 4. Array items & prefixItems checks (including nullable arrays `type: ["array", "null"]`)
+        if (hasJsonType(node, 'array')) {
+          const hasItems = node['items'] !== undefined;
+          const hasPrefixItems = Array.isArray(node['prefixItems']) && node['prefixItems'].length > 0;
+          if (!hasItems && !hasPrefixItems) {
             issues.push({
               ruleId: 'MSB008',
               dialect: 'mcp-2026-core',
               severity: 'error',
               toolName: tool.name,
               schemaPath: `${path}/items`,
-              message: 'Array schema is missing "items", which fails OpenAI and Gemini function compilers',
+              message: 'Array schema is missing "items" (or non-empty "prefixItems"), which fails OpenAI and Gemini function compilers',
             });
-          } else if (isPlainObj(node['items'])) {
+          }
+          if (isPlainObj(node['items'])) {
             walk(node['items'], `${path}/items`, depth + 1);
+          }
+          if (Array.isArray(node['prefixItems'])) {
+            (node['prefixItems'] as unknown[]).forEach((itemSchema, idx) => {
+              if (isPlainObj(itemSchema)) {
+                walk(itemSchema, `${path}/prefixItems/${idx}`, depth + 1);
+              }
+            });
           }
         }
 
@@ -375,7 +403,7 @@ function collectLocalDefinitions(root: Record<string, unknown>): Map<string, Rec
     if (isPlainObj(block)) {
       for (const [name, schema] of Object.entries(block)) {
         if (isPlainObj(schema)) {
-          map.set(`#/${containerKey}/${name}`, schema);
+          map.set(`#/${containerKey}/${encodeJsonPointerToken(name)}`, schema);
         }
       }
     }

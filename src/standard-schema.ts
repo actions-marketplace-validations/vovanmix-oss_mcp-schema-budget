@@ -1,10 +1,5 @@
 import type { McpToolDefinition } from './types.js';
 
-/**
- * Minimal structural interface matching `@standard-schema/spec` v1.1+ JSON Schema
- * (`StandardJSONSchemaV1`) so Zod v4, Valibot, and ArkType schemas can be converted
- * without pulling runtime peer dependencies.
- */
 export interface StandardJsonSchemaLike {
   readonly '~standard': {
     readonly version: 1;
@@ -40,8 +35,15 @@ function resolveSchemaInput(
 ): Record<string, unknown> {
   if (isStandardJsonSchema(schema)) {
     const js = schema['~standard'].jsonSchema!;
-    const fn = direction === 'output' && typeof js.output === 'function' ? js.output : js.input;
-    return fn({ target });
+    if (direction === 'output') {
+      if (typeof js.output !== 'function') {
+        throw new TypeError(
+          `StandardJSONSchemaV1 validator (vendor "${schema['~standard'].vendor}") does not implement ~standard.jsonSchema.output for outputSchema conversion.`,
+        );
+      }
+      return js.output({ target });
+    }
+    return js.input({ target });
   }
   if (isStandardSchemaV1(schema)) {
     const vendor =
@@ -54,11 +56,6 @@ function resolveSchemaInput(
   return schema;
 }
 
-/**
- * Converts a `@standard-schema/spec` JSON-Schema-capable validator or plain JSON Schema object
- * into a normalized `McpToolDefinition`. Throws a `TypeError` if given a `StandardSchemaV1`-only
- * validator lacking `~standard.jsonSchema.input`.
- */
 export function defineAuditedMcpTool(input: {
   name: string;
   description?: string;

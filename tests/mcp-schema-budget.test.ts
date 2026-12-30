@@ -216,6 +216,64 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
     expect(md).toContain('`bloated_admin_tool`');
   });
 
+
+  it('surfaces MSB104 on circular JS schemas in checkSchemaBudget, validates prefixItems/nullable arrays/RFC6901/#/$ref/Object.hasOwn, and guards missing outputSchema converters', () => {
+    const cyc: Record<string, unknown> = { type: 'object', additionalProperties: false, properties: {} };
+    (cyc['properties'] as Record<string, unknown>)['self'] = cyc;
+    const cycReport = checkSchemaBudget([{ name: 'cyclic_js', description: 'cyclic', inputSchema: cyc }]);
+    expect(cycReport.passed).toBe(false);
+    expect(cycReport.dialectIssues.map((d) => d.ruleId)).toContain('MSB104');
+
+    // Root '#' self-ref is MSB104 (cycle), RFC 6901 ~1 and ~0 resolve cleanly, and Object.prototype keys fail MSB006
+    const pointerTool: McpToolDefinition = {
+      name: 'pointer_test',
+      description: 'Tests RFC 6901 and prototype pollution in required',
+      inputSchema: {
+        type: 'object',
+        $defs: {
+          'a/b': { type: 'string', description: 'slash def' },
+          'c~d': { type: 'number', description: 'tilde def' },
+        },
+        required: ['toString'],
+        properties: {
+          slashProp: { $ref: '#/$defs/a~1b' },
+          tildeProp: { $ref: '#/$defs/c~0d' },
+          rootLoop: { $ref: '#' },
+          nullableArrNoItems: { type: ['array', 'null'], description: 'missing items' },
+          tupleWithBadElem: {
+            type: 'array',
+            description: 'tuple',
+            prefixItems: [{ type: 'object', properties: { x: { type: 'string', description: 'x' } } }],
+          },
+        },
+      },
+    };
+    const ptrReport = checkSchemaBudget([pointerTool], { targetDialects: ['mcp-2026-core', 'openai-strict'] });
+    expect(ptrReport.passed).toBe(false);
+    const ids = ptrReport.dialectIssues.map((i) => i.ruleId);
+    expect(ids).not.toContain('MSB103'); // ~1 and ~0 resolved!
+    expect(ids).not.toContain('MSB101'); // '#' is local, not external!
+    expect(ids).toContain('MSB104'); // '#' root cycle
+    expect(ids).toContain('MSB006'); // 'toString' not own property
+    expect(ids).toContain('MSB008'); // nullable array missing items
+    expect(ids).toContain('MSB301'); // prefixItems[0] missing additionalProperties: false
+
+    // Missing jsonSchema.output throws TypeError when passed as outputSchema
+    expect(() =>
+      defineAuditedMcpTool({
+        name: 'missing_out_conv',
+        inputSchema: { type: 'object', properties: {} },
+        outputSchema: {
+          '~standard': {
+            version: 1,
+            vendor: 'input-only-mock',
+            jsonSchema: { input: () => ({ type: 'object', properties: {} }) },
+          },
+        },
+      }),
+    ).toThrow(TypeError);
+  });
+
   it('executes CLI with flags before positional file, rejects NaN numeric flags, and works via symlinked bin', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'msb-cli-'));
     try {
@@ -246,6 +304,8 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
       // Invalid numeric budget flag must fail (not silently become NaN)
       expect(await runCli(['check', toolsFile, '--max-total', 'notanumber'])).toBe(1);
       expect(await runCli(['check', toolsFile, '--dialects', 'bogus-dialect'])).toBe(1);
+      expect(await runCli(['check', toolsFile, '--max-totl', '1'])).toBe(1);
+      expect(await runCli(['check', toolsFile, '--max-total=1'])).toBe(1);
 
       const symlinkBin = join(dir, 'mcp-schema-budget-bin');
       await symlink(resolve('dist/cli.js'), symlinkBin);
