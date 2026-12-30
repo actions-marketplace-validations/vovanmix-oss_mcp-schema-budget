@@ -1,0 +1,60 @@
+name: 'MCP Schema & Token Budget CI Gate'
+description: 'Deterministic cross-client MCP tool-schema validator and prompt-token budget regression gate.'
+author: 'vovanmix-oss'
+branding:
+  icon: 'sliders'
+  color: 'purple'
+inputs:
+  tools-file:
+    description: 'Path to MCP tools/list JSON payload'
+    required: true
+  baseline:
+    description: 'Optional path to committed .mcp-budget.json lockfile'
+    required: false
+    default: ''
+  max-total:
+    description: 'Optional max total server schema token budget'
+    required: false
+    default: ''
+  max-tool:
+    description: 'Optional max single-tool schema token budget'
+    required: false
+    default: ''
+  max-growth-pct:
+    description: 'Optional max percentage growth over baseline'
+    required: false
+    default: ''
+  format:
+    description: 'Output format: markdown, json, sarif, or junit'
+    required: false
+    default: 'markdown'
+  output:
+    description: 'Optional output report file path'
+    required: false
+    default: ''
+runs:
+  using: 'composite'
+  steps:
+    - name: Run mcp-schema-budget
+      shell: bash
+      env:
+        MSB_TOOLS: ${{ inputs.tools-file }}
+        MSB_BASE: ${{ inputs.baseline }}
+        MSB_MAX_TOTAL: ${{ inputs.max-total }}
+        MSB_MAX_TOOL: ${{ inputs.max-tool }}
+        MSB_MAX_PCT: ${{ inputs.max-growth-pct }}
+        MSB_FMT: ${{ inputs.format }}
+        MSB_OUT: ${{ inputs.output }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
+          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
+          npm --prefix "${{ github.action_path }}" run build --silent
+        fi
+        ARGS=("check" "$MSB_TOOLS" "--format" "$MSB_FMT")
+        [ -n "$MSB_BASE" ] && ARGS+=("--baseline" "$MSB_BASE")
+        [ -n "$MSB_MAX_TOTAL" ] && ARGS+=("--max-total" "$MSB_MAX_TOTAL")
+        [ -n "$MSB_MAX_TOOL" ] && ARGS+=("--max-tool" "$MSB_MAX_TOOL")
+        [ -n "$MSB_MAX_PCT" ] && ARGS+=("--max-growth-pct" "$MSB_MAX_PCT")
+        [ -n "$MSB_OUT" ] && ARGS+=("-o" "$MSB_OUT")
+        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"

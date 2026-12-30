@@ -1,0 +1,64 @@
+{
+  "name": "mcp-schema-budget",
+  "version": "0.1.0",
+  "description": "Deterministic MCP tool-schema cross-client compatibility validator (Claude, OpenAI Strict, Gemini), Standard Schema v1 adapter, and context-token budget CI gate.",
+  "license": "MIT",
+  "author": "vovanmix",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "mcp-schema-budget": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vovanmix-oss/mcp-schema-budget.git"
+  },
+  "homepage": "https://github.com/vovanmix-oss/mcp-schema-budget#readme",
+  "bugs": {
+    "url": "https://github.com/vovanmix-oss/mcp-schema-budget/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "json-schema",
+    "token-budget",
+    "standard-schema",
+    "ci",
+    "github-actions",
+    "claude",
+    "openai",
+    "gemini"
+  ],
+  "dependencies": {
+    "ci-report-kit": "github:vovanmix-oss/ci-report-kit#v0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}
