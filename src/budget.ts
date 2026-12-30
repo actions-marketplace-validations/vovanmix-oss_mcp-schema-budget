@@ -1,6 +1,6 @@
 import { fnv1a64Hex, SarifBuilder, sarifToJUnit, type JUnitTestSuites, type SarifLog } from 'ci-report-kit';
 import { ALL_DIALECTS, validateToolDialects } from './dialects.js';
-import { measureToolTokens } from './tokenizer.js';
+import { canonicalJsonStringify, measureToolTokens } from './tokenizer.js';
 import type {
   BudgetAuditReport,
   BudgetLockfile,
@@ -65,7 +65,13 @@ export function createBudgetLockfile(tools: readonly McpToolDefinition[]): Budge
       descriptionTokens: measured.descriptionTokens,
       propertyCount: measured.propertyCount,
       maxDepth: measured.maxDepth,
-      schemaHash: fnv1a64Hex(JSON.stringify({ d: tool.description ?? '', i: tool.inputSchema, o: tool.outputSchema })),
+      schemaHash: fnv1a64Hex(
+        canonicalJsonStringify({
+          d: tool.description ?? '',
+          i: tool.inputSchema,
+          o: tool.outputSchema ?? null,
+        }),
+      ),
     };
   }
 
@@ -144,12 +150,30 @@ export function checkSchemaBudget(
   const dialects = policy.targetDialects ?? ALL_DIALECTS;
   const requireDescriptions = policy.requireDescriptions ?? true;
 
-  const measuredTools = tools.map(measureToolTokens);
-  const totalTokens = measuredTools.reduce((acc, t) => acc + t.totalTokens, 0);
   const dialectIssues = tools.flatMap((t) => validateToolDialects(t, dialects, requireDescriptions));
+  const measuredTools = tools.map((t) => {
+    try {
+      return measureToolTokens(t);
+    } catch (err) {
+      if (err instanceof TypeError && dialectIssues.some((d) => d.toolName === t.name && d.ruleId === 'MSB104')) {
+        return {
+          name: t.name,
+          nameTokens: 1,
+          descriptionTokens: 0,
+          inputSchemaTokens: 0,
+          outputSchemaTokens: 0,
+          framingOverheadTokens: 12,
+          totalTokens: 13,
+          propertyCount: 0,
+          maxDepth: 0,
+        };
+      }
+      throw err;
+    }
+  });
+  const totalTokens = measuredTools.reduce((acc, t) => acc + t.totalTokens, 0);
   const budgetViolations: BudgetAuditReport['budgetViolations'] = [];
 
-  // Duplicate tool names check
   const seenNames = new Set<string>();
   for (const t of tools) {
     if (seenNames.has(t.name)) {
@@ -236,9 +260,6 @@ export function checkSchemaBudget(
   };
 }
 
-/**
- * Formats a concise GitHub Pull Request Markdown summary table from a budget audit report.
- */
 export function formatMarkdownPrReport(report: BudgetAuditReport): string {
   const statusBadge = report.passed ? 'PASSED' : 'FAILED';
   const lines: string[] = [

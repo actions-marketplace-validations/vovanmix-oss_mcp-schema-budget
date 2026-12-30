@@ -4,9 +4,46 @@ const IDENTIFIER_SPLIT_RE = /([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])|[_\-./:\\]+/
 const TOKEN_CHUNK_RE = /[A-Za-z]+|\d{1,3}|[^\sA-Za-z\d]/g;
 
 /**
- * Deterministic, zero-dependency subword token estimator calibrated to modern BPE
- * code/JSON tokenizers (o200k / cl100k / Claude / Gemini tool-prompt serialization).
- * Guarantees 100% repeatability across CI runs with zero network calls or binary blobs.
+ * Deterministically serializes a JSON-compatible value with lexicographically sorted
+ * object keys and explicit cycle detection so lockfile hashes and token estimates
+ * are invariant to key ordering.
+ */
+export function canonicalJsonStringify(value: unknown): string {
+  const stack = new Set<object>();
+
+  const serialize = (val: unknown): string => {
+    if (val === null || val === undefined) return 'null';
+    if (typeof val === 'boolean' || typeof val === 'number') {
+      return Number.isFinite(val as number) || typeof val === 'boolean' ? JSON.stringify(val) : 'null';
+    }
+    if (typeof val === 'string') return JSON.stringify(val);
+    if (typeof val !== 'object') return JSON.stringify(String(val));
+
+    if (stack.has(val)) {
+      throw new TypeError('Cannot serialize circular object reference in MCP tool schema');
+    }
+    stack.add(val);
+    try {
+      if (Array.isArray(val)) {
+        return `[${val.map((item) => serialize(item)).join(',')}]`;
+      }
+      const rec = val as Record<string, unknown>;
+      const keys = Object.keys(rec)
+        .filter((k) => rec[k] !== undefined)
+        .sort();
+      return `{${keys.map((k) => `${JSON.stringify(k)}:${serialize(rec[k])}`).join(',')}}`;
+    } finally {
+      stack.delete(val);
+    }
+  };
+
+  return serialize(value);
+}
+
+/**
+ * Deterministic, zero-dependency subword heuristic token estimator for JSON Schema
+ * and tool-prompt serialization. Guarantees 100% repeatability across CI runs with
+ * zero network calls or external tokenizer blobs.
  */
 export function estimateTextTokens(text: string): number {
   if (!text) return 0;
@@ -22,14 +59,12 @@ export function estimateTextTokens(text: string): number {
   let tokens = 0;
   for (const chunk of chunks) {
     if (/^[A-Za-z]+$/.test(chunk)) {
-      // Common English/code words <= 5 chars are typically 1 BPE token; longer words split ~4.5 chars/token
       tokens += chunk.length <= 5 ? 1 : Math.ceil(chunk.length / 4.5);
     } else {
       tokens += 1;
     }
   }
 
-  // Multi-byte UTF-8 overhead (non-ASCII characters average extra BPE byte tokens)
   const utf8Bytes = new TextEncoder().encode(text).byteLength;
   const extraUtf8Bytes = Math.max(0, utf8Bytes - text.length);
   tokens += Math.ceil(extraUtf8Bytes / 2);
@@ -43,7 +78,7 @@ export function estimateTextTokens(text: string): number {
  */
 export function estimateJsonSchemaTokens(schema: Record<string, unknown> | undefined): number {
   if (!schema) return 0;
-  const compact = JSON.stringify(schema);
+  const compact = canonicalJsonStringify(schema);
   return estimateTextTokens(compact);
 }
 
@@ -105,7 +140,6 @@ export function measureToolTokens(tool: McpToolDefinition): ToolTokenBreakdown {
   const descriptionTokens = estimateTextTokens(tool.description ?? '');
   const inputSchemaTokens = estimateJsonSchemaTokens(tool.inputSchema);
   const outputSchemaTokens = estimateJsonSchemaTokens(tool.outputSchema);
-  // Standard function-declaration wrapper overhead across Claude/OpenAI/Gemini (~12 framing tokens/tool)
   const framingOverheadTokens = 12;
   const stats = measureSchemaStats(tool.inputSchema);
 
