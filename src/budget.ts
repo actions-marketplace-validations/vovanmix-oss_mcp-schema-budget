@@ -53,11 +53,39 @@ export function extractToolsFromPayload(payload: unknown): McpToolDefinition[] {
 
 export function createBudgetLockfile(tools: readonly McpToolDefinition[]): BudgetLockfile {
   const sorted = [...tools].sort((a, b) => a.name.localeCompare(b.name));
-  const entries: BudgetLockfile['tools'] = {};
+  const entries: BudgetLockfile['tools'] = Object.create(null) as BudgetLockfile['tools'];
   let totalTokens = 0;
 
   for (const tool of sorted) {
-    const measured = measureToolTokens(tool);
+    let measured;
+    let schemaHash: string;
+    try {
+      measured = measureToolTokens(tool);
+      schemaHash = fnv1a64Hex(
+        canonicalJsonStringify({
+          d: tool.description ?? '',
+          i: tool.inputSchema,
+          o: tool.outputSchema ?? null,
+        }),
+      );
+    } catch (err) {
+      if (err instanceof TypeError) {
+        measured = {
+          name: tool.name,
+          nameTokens: 1,
+          descriptionTokens: 0,
+          inputSchemaTokens: 0,
+          outputSchemaTokens: 0,
+          framingOverheadTokens: 12,
+          totalTokens: 13,
+          propertyCount: 0,
+          maxDepth: 0,
+        };
+        schemaHash = 'circular-schema-error';
+      } else {
+        throw err;
+      }
+    }
     totalTokens += measured.totalTokens;
     entries[tool.name] = {
       totalTokens: measured.totalTokens,
@@ -65,13 +93,7 @@ export function createBudgetLockfile(tools: readonly McpToolDefinition[]): Budge
       descriptionTokens: measured.descriptionTokens,
       propertyCount: measured.propertyCount,
       maxDepth: measured.maxDepth,
-      schemaHash: fnv1a64Hex(
-        canonicalJsonStringify({
-          d: tool.description ?? '',
-          i: tool.inputSchema,
-          o: tool.outputSchema ?? null,
-        }),
-      ),
+      schemaHash,
     };
   }
 
@@ -83,16 +105,43 @@ export function createBudgetLockfile(tools: readonly McpToolDefinition[]): Budge
   };
 }
 
+export function validateBudgetLockfile(raw: unknown): BudgetLockfile {
+  if (
+    !isObj(raw) ||
+    raw['version'] !== 1 ||
+    typeof raw['totalTokens'] !== 'number' ||
+    !Number.isFinite(raw['totalTokens']) ||
+    typeof raw['toolCount'] !== 'number' ||
+    !Number.isFinite(raw['toolCount']) ||
+    !isObj(raw['tools'])
+  ) {
+    throw new Error('Invalid .mcp-budget.json baseline lockfile: expected { version: 1, totalTokens, toolCount, tools }');
+  }
+  for (const [name, entry] of Object.entries(raw['tools'])) {
+    if (
+      !isObj(entry) ||
+      typeof entry['totalTokens'] !== 'number' ||
+      !Number.isFinite(entry['totalTokens']) ||
+      typeof entry['schemaHash'] !== 'string'
+    ) {
+      throw new Error(`Invalid .mcp-budget.json entry for tool "${name}"`);
+    }
+  }
+  return raw as unknown as BudgetLockfile;
+}
+
 export function diffBudgetLockfile(
   baseline: BudgetLockfile,
   current: BudgetLockfile,
 ): NonNullable<BudgetAuditReport['diff']> {
+  validateBudgetLockfile(baseline);
+  validateBudgetLockfile(current);
   const allNames = Array.from(new Set([...Object.keys(baseline.tools), ...Object.keys(current.tools)])).sort();
   const entries: ToolBudgetDelta[] = [];
 
   for (const name of allNames) {
-    const prev = baseline.tools[name];
-    const next = current.tools[name];
+    const prev = Object.hasOwn(baseline.tools, name) ? baseline.tools[name] : undefined;
+    const next = Object.hasOwn(current.tools, name) ? current.tools[name] : undefined;
     if (!prev && next) {
       entries.push({
         name,
@@ -155,7 +204,17 @@ export function checkSchemaBudget(
     try {
       return measureToolTokens(t);
     } catch (err) {
-      if (err instanceof TypeError && dialectIssues.some((d) => d.toolName === t.name && d.ruleId === 'MSB104')) {
+      if (err instanceof TypeError) {
+        if (!dialectIssues.some((d) => d.toolName === t.name && d.ruleId === 'MSB104')) {
+          dialectIssues.push({
+            ruleId: 'MSB104',
+            dialect: 'mcp-2026-core',
+            severity: 'error',
+            toolName: t.name,
+            schemaPath: '/inputSchema',
+            message: err.message,
+          });
+        }
         return {
           name: t.name,
           nameTokens: 1,
@@ -282,7 +341,7 @@ export function formatMarkdownPrReport(report: BudgetAuditReport): string {
   lines.push('|---|---:|---:|---:|---:|---:|');
   for (const t of [...report.tools].sort((a, b) => b.totalTokens - a.totalTokens)) {
     lines.push(
-      `| \`${t.name}\` | ${t.totalTokens} | ${t.inputSchemaTokens} | ${t.descriptionTokens} | ${t.propertyCount} | ${t.maxDepth} |`,
+      `| \`${t.name}\` | ${t.totalTokens} | ${t.inputSchemaTokens + t.outputSchemaTokens} | ${t.descriptionTokens} | ${t.propertyCount} | ${t.maxDepth} |`,
     );
   }
 
@@ -304,7 +363,7 @@ export function formatMarkdownPrReport(report: BudgetAuditReport): string {
 export function budgetReportToSarif(report: BudgetAuditReport, sourceFile = 'mcp-tools.json'): SarifLog {
   const builder = new SarifBuilder({
     toolName: 'mcp-schema-budget',
-    toolVersion: '0.1.0',
+    toolVersion: '0.1.1',
     informationUri: 'https://github.com/vovanmix-oss/mcp-schema-budget',
   });
 
