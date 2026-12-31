@@ -14,7 +14,7 @@
     }
   },
   "bin": {
-    "mcp-schema-budget": "./dist/cli.js"
+    "mcp-schema-budget": "dist/cli.js"
   },
   "files": [
     "dist",
