@@ -10,6 +10,8 @@ import {
   budgetReportToSarif,
   checkSchemaBudget,
   createBudgetLockfile,
+  normalizeSchemaForOpenAiStrict,
+  validateBudgetLockfile,
   defineAuditedMcpTool,
   diffBudgetLockfile,
   extractToolsFromPayload,
@@ -407,5 +409,45 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('handles __proto__/constructor tool names safely, rejects NaN lockfiles, survives circular additionalProperties, and normalizes conditional branches', () => {
+    const protoLock = createBudgetLockfile([
+      {
+        name: '__proto__',
+        description: 'Prototype key test',
+        inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+      },
+    ]);
+    expect(Object.hasOwn(protoLock.tools, '__proto__')).toBe(true);
+    expect(Object.keys(protoLock.tools)).toEqual(['__proto__']);
+
+    const emptyLock = createBudgetLockfile([]);
+    const diffCtor = diffBudgetLockfile(
+      { version: 1, totalTokens: 0, toolCount: 0, tools: {} },
+      createBudgetLockfile([
+        {
+          name: 'constructor',
+          description: 'Ctor key test',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+        },
+      ]),
+    );
+    expect(diffCtor.entries[0]?.status).toBe('added');
+    expect(Number.isFinite(diffCtor.entries[0]?.deltaTokens)).toBe(true);
+    expect(() => validateBudgetLockfile({ ...emptyLock, totalTokens: Number.NaN })).toThrow();
+
+    const circ: Record<string, unknown> = { type: 'object', properties: {} };
+    circ['additionalProperties'] = circ;
+    const circReport = checkSchemaBudget([{ name: 'circ_addprop', description: 'Circular', inputSchema: circ }]);
+    expect(circReport.dialectIssues.some((i) => i.ruleId === 'MSB104')).toBe(true);
+
+    const normalized = normalizeSchemaForOpenAiStrict({
+      type: 'object',
+      properties: { a: { type: 'string' } },
+      if: { type: 'object', properties: { flag: { type: 'boolean' } } },
+    });
+    expect((normalized['if'] as Record<string, unknown>)['additionalProperties']).toBe(false);
+    expect((normalized['if'] as Record<string, unknown>)['required']).toEqual(['flag']);
   });
 });

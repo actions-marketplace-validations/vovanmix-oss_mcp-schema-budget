@@ -53,7 +53,7 @@ export function extractToolsFromPayload(payload: unknown): McpToolDefinition[] {
 
 export function createBudgetLockfile(tools: readonly McpToolDefinition[]): BudgetLockfile {
   const sorted = [...tools].sort((a, b) => a.name.localeCompare(b.name));
-  const entries: BudgetLockfile['tools'] = {};
+  const entries: BudgetLockfile['tools'] = Object.create(null) as BudgetLockfile['tools'];
   let totalTokens = 0;
 
   for (const tool of sorted) {
@@ -110,10 +110,22 @@ export function validateBudgetLockfile(raw: unknown): BudgetLockfile {
     !isObj(raw) ||
     raw['version'] !== 1 ||
     typeof raw['totalTokens'] !== 'number' ||
+    !Number.isFinite(raw['totalTokens']) ||
     typeof raw['toolCount'] !== 'number' ||
+    !Number.isFinite(raw['toolCount']) ||
     !isObj(raw['tools'])
   ) {
     throw new Error('Invalid .mcp-budget.json baseline lockfile: expected { version: 1, totalTokens, toolCount, tools }');
+  }
+  for (const [name, entry] of Object.entries(raw['tools'])) {
+    if (
+      !isObj(entry) ||
+      typeof entry['totalTokens'] !== 'number' ||
+      !Number.isFinite(entry['totalTokens']) ||
+      typeof entry['schemaHash'] !== 'string'
+    ) {
+      throw new Error(`Invalid .mcp-budget.json entry for tool "${name}"`);
+    }
   }
   return raw as unknown as BudgetLockfile;
 }
@@ -128,8 +140,8 @@ export function diffBudgetLockfile(
   const entries: ToolBudgetDelta[] = [];
 
   for (const name of allNames) {
-    const prev = baseline.tools[name];
-    const next = current.tools[name];
+    const prev = Object.hasOwn(baseline.tools, name) ? baseline.tools[name] : undefined;
+    const next = Object.hasOwn(current.tools, name) ? current.tools[name] : undefined;
     if (!prev && next) {
       entries.push({
         name,
@@ -192,7 +204,17 @@ export function checkSchemaBudget(
     try {
       return measureToolTokens(t);
     } catch (err) {
-      if (err instanceof TypeError && dialectIssues.some((d) => d.toolName === t.name && d.ruleId === 'MSB104')) {
+      if (err instanceof TypeError) {
+        if (!dialectIssues.some((d) => d.toolName === t.name && d.ruleId === 'MSB104')) {
+          dialectIssues.push({
+            ruleId: 'MSB104',
+            dialect: 'mcp-2026-core',
+            severity: 'error',
+            toolName: t.name,
+            schemaPath: '/inputSchema',
+            message: err.message,
+          });
+        }
         return {
           name: t.name,
           nameTokens: 1,

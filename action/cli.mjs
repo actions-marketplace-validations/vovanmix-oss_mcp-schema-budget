@@ -684,7 +684,7 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
     const defs = collectLocalDefinitions(schemaRoot);
     const visitingRefs = /* @__PURE__ */ new Set();
     const activeObjects = /* @__PURE__ */ new WeakSet();
-    const fullyValidatedObjects = /* @__PURE__ */ new WeakSet();
+    const shallowestValidatedDepth = /* @__PURE__ */ new WeakMap();
     const walk = (node, path, depth) => {
       if (activeObjects.has(node)) {
         issues.push({
@@ -697,7 +697,8 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
         });
         return;
       }
-      if (fullyValidatedObjects.has(node)) {
+      const prevDepth = shallowestValidatedDepth.get(node);
+      if (prevDepth !== void 0 && (prevDepth <= depth || depth <= 5)) {
         return;
       }
       activeObjects.add(node);
@@ -935,13 +936,16 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
           if (isPlainObj(node["items"])) {
             walk(node["items"], `${path}/items`, depth + 1);
           }
-          if (Array.isArray(node["prefixItems"])) {
-            node["prefixItems"].forEach((itemSchema, idx) => {
-              if (isPlainObj(itemSchema)) {
-                walk(itemSchema, `${path}/prefixItems/${idx}`, depth + 1);
-              }
-            });
-          }
+        }
+        if (Array.isArray(node["prefixItems"])) {
+          node["prefixItems"].forEach((itemSchema, idx) => {
+            if (isPlainObj(itemSchema)) {
+              walk(itemSchema, `${path}/prefixItems/${idx}`, depth + 1);
+            }
+          });
+        }
+        if (isPlainObj(node["additionalProperties"])) {
+          walk(node["additionalProperties"], `${path}/additionalProperties`, depth + 1);
         }
         for (const comb of ["anyOf", "oneOf", "allOf"]) {
           if (Array.isArray(node[comb])) {
@@ -982,7 +986,8 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
             }
           }
         }
-        fullyValidatedObjects.add(node);
+        const prev = shallowestValidatedDepth.get(node);
+        if (prev === void 0 || depth < prev) shallowestValidatedDepth.set(node, depth);
       } finally {
         activeObjects.delete(node);
       }
@@ -1174,7 +1179,7 @@ function extractToolsFromPayload(payload) {
 }
 function createBudgetLockfile(tools) {
   const sorted = [...tools].sort((a, b) => a.name.localeCompare(b.name));
-  const entries = {};
+  const entries = /* @__PURE__ */ Object.create(null);
   let totalTokens = 0;
   for (const tool of sorted) {
     let measured;
@@ -1224,8 +1229,13 @@ function createBudgetLockfile(tools) {
   };
 }
 function validateBudgetLockfile(raw) {
-  if (!isObj(raw) || raw["version"] !== 1 || typeof raw["totalTokens"] !== "number" || typeof raw["toolCount"] !== "number" || !isObj(raw["tools"])) {
+  if (!isObj(raw) || raw["version"] !== 1 || typeof raw["totalTokens"] !== "number" || !Number.isFinite(raw["totalTokens"]) || typeof raw["toolCount"] !== "number" || !Number.isFinite(raw["toolCount"]) || !isObj(raw["tools"])) {
     throw new Error("Invalid .mcp-budget.json baseline lockfile: expected { version: 1, totalTokens, toolCount, tools }");
+  }
+  for (const [name, entry] of Object.entries(raw["tools"])) {
+    if (!isObj(entry) || typeof entry["totalTokens"] !== "number" || !Number.isFinite(entry["totalTokens"]) || typeof entry["schemaHash"] !== "string") {
+      throw new Error(`Invalid .mcp-budget.json entry for tool "${name}"`);
+    }
   }
   return raw;
 }
@@ -1235,8 +1245,8 @@ function diffBudgetLockfile(baseline, current) {
   const allNames = Array.from(/* @__PURE__ */ new Set([...Object.keys(baseline.tools), ...Object.keys(current.tools)])).sort();
   const entries = [];
   for (const name of allNames) {
-    const prev = baseline.tools[name];
-    const next = current.tools[name];
+    const prev = Object.hasOwn(baseline.tools, name) ? baseline.tools[name] : void 0;
+    const next = Object.hasOwn(current.tools, name) ? current.tools[name] : void 0;
     if (!prev && next) {
       entries.push({
         name,
@@ -1286,7 +1296,17 @@ function checkSchemaBudget(tools, policy = {}, baseline) {
     try {
       return measureToolTokens(t);
     } catch (err) {
-      if (err instanceof TypeError && dialectIssues.some((d) => d.toolName === t.name && d.ruleId === "MSB104")) {
+      if (err instanceof TypeError) {
+        if (!dialectIssues.some((d) => d.toolName === t.name && d.ruleId === "MSB104")) {
+          dialectIssues.push({
+            ruleId: "MSB104",
+            dialect: "mcp-2026-core",
+            severity: "error",
+            toolName: t.name,
+            schemaPath: "/inputSchema",
+            message: err.message
+          });
+        }
         return {
           name: t.name,
           nameTokens: 1,

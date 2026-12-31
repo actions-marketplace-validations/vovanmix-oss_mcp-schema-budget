@@ -187,7 +187,7 @@ export function validateToolDialects(
     const defs = collectLocalDefinitions(schemaRoot);
     const visitingRefs = new Set<string>();
     const activeObjects = new WeakSet<object>();
-    const fullyValidatedObjects = new WeakSet<object>();
+    const shallowestValidatedDepth = new WeakMap<object, number>();
 
     const walk = (node: Record<string, unknown>, path: string, depth: number): void => {
       if (activeObjects.has(node)) {
@@ -201,7 +201,8 @@ export function validateToolDialects(
         });
         return;
       }
-      if (fullyValidatedObjects.has(node)) {
+      const prevDepth = shallowestValidatedDepth.get(node);
+      if (prevDepth !== undefined && (prevDepth <= depth || depth <= 5)) {
         return;
       }
       activeObjects.add(node);
@@ -467,13 +468,17 @@ export function validateToolDialects(
           if (isPlainObj(node['items'])) {
             walk(node['items'], `${path}/items`, depth + 1);
           }
-          if (Array.isArray(node['prefixItems'])) {
-            (node['prefixItems'] as unknown[]).forEach((itemSchema, idx) => {
-              if (isPlainObj(itemSchema)) {
-                walk(itemSchema, `${path}/prefixItems/${idx}`, depth + 1);
-              }
-            });
-          }
+        }
+        // Always traverse prefixItems & object-valued additionalProperties to catch circular JS refs even when type is omitted
+        if (Array.isArray(node['prefixItems'])) {
+          (node['prefixItems'] as unknown[]).forEach((itemSchema, idx) => {
+            if (isPlainObj(itemSchema)) {
+              walk(itemSchema, `${path}/prefixItems/${idx}`, depth + 1);
+            }
+          });
+        }
+        if (isPlainObj(node['additionalProperties'])) {
+          walk(node['additionalProperties'], `${path}/additionalProperties`, depth + 1);
         }
 
         // 7. Combinator & conditional branches
@@ -518,7 +523,8 @@ export function validateToolDialects(
             }
           }
         }
-        fullyValidatedObjects.add(node);
+        const prev = shallowestValidatedDepth.get(node);
+        if (prev === undefined || depth < prev) shallowestValidatedDepth.set(node, depth);
       } finally {
         activeObjects.delete(node);
       }

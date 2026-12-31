@@ -49,7 +49,7 @@ export function normalizeSchemaForOpenAiStrict(schema: Record<string, unknown>):
           mappedDefs[dk] = isPlainRecord(dv) ? visit(dv) : dv;
         }
         out[k] = mappedDefs;
-      } else if (k === 'items' && isPlainRecord(v)) {
+      } else if ((k === 'items' || k === 'not' || k === 'if' || k === 'then' || k === 'else') && isPlainRecord(v)) {
         out[k] = visit(v);
       } else if ((k === 'anyOf' || k === 'oneOf' || k === 'allOf' || k === 'prefixItems') && Array.isArray(v)) {
         out[k] = v.map((el) => (isPlainRecord(el) ? visit(el) : el));
