@@ -62,12 +62,20 @@ npx mcp-schema-budget check tools-list.json \
 ```
 
 ```yaml
-- uses: vovanmix-oss/mcp-schema-budget@v0.1.0
+- uses: vovanmix-oss/mcp-schema-budget@v1
   with:
     tools-file: artifacts/tools-list.json
     baseline: .mcp-budget.json
     max-total: '4000'
     max-growth-pct: '10'
+```
+
+## Real-World 24-Tool MCP Server Benchmark (`npm run verify:real`)
+
+Audit a 24-tool GitHub-style MCP server simultaneously against `mcp-2026-core`, `anthropic-claude`, `openai-strict`, and `google-gemini` function compilers plus `.mcp-budget.json` lockfile gating in one command:
+
+```bash
+npm run build && npm run verify:real
 ```
 
 ## Ecosystem (`vovanmix-oss`)
