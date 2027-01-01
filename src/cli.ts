@@ -14,6 +14,7 @@ import {
   validateBudgetLockfile,
 } from './budget.js';
 import { ALL_DIALECTS } from './dialects.js';
+import { introspectHttpMcpTools, introspectStdioMcpTools } from './introspect.js';
 import type { BudgetLockfile, BudgetPolicy, ClientDialect } from './types.js';
 
 const HELP = `mcp-schema-budget — Deterministic MCP tool-schema compatibility & token-budget CI gate
@@ -35,8 +36,10 @@ const CHECK_VALUE_FLAGS = new Set([
   '--max-growth-pct',
   '--dialects',
   '--format',
+  '--stdio',
+  '--url',
 ]);
-const SNAPSHOT_VALUE_FLAGS = new Set(['-o', '--output']);
+const SNAPSHOT_VALUE_FLAGS = new Set(['-o', '--output', '--stdio', '--url']);
 
 const VALID_FORMATS = new Set(['markdown', 'json', 'sarif', 'junit']);
 const VALID_DIALECTS = new Set<string>(ALL_DIALECTS);
@@ -116,11 +119,18 @@ export async function runCli(argv: string[]): Promise<number> {
 
     const allowedFlags = cmd === 'check' ? CHECK_VALUE_FLAGS : SNAPSHOT_VALUE_FLAGS;
     const { positional, flags } = parseCommandArgs(argv.slice(1), allowedFlags);
-    const target = positional[0];
-    if (!target) throw new Error(`${cmd} requires a <tools.json> file path`);
-
-    const raw = await readFile(target, 'utf8');
-    const tools = extractToolsFromPayload(JSON.parse(raw));
+    const stdioCmd = flags.get('--stdio');
+    const httpUrl = flags.get('--url');
+    const fileTarget = positional[0];
+    if (!fileTarget && !stdioCmd && !httpUrl) {
+      throw new Error(`${cmd} requires a <tools.json> path, --stdio "<cmd>", or --url "<http-url>"`);
+    }
+    const target = fileTarget ?? (stdioCmd ? `stdio:${stdioCmd}` : `http:${httpUrl}`);
+    const tools = stdioCmd
+      ? await introspectStdioMcpTools(stdioCmd)
+      : httpUrl
+        ? await introspectHttpMcpTools(httpUrl)
+        : extractToolsFromPayload(JSON.parse(await readFile(fileTarget!, 'utf8')));
     const outPath = flags.get('-o') ?? flags.get('--output');
 
     if (cmd === 'snapshot') {
@@ -189,6 +199,10 @@ export async function runCli(argv: string[]): Promise<number> {
       rendered = formatMarkdownPrReport(report);
     }
 
+    if (process.env['GITHUB_STEP_SUMMARY']) {
+      const md = '<!-- vovanmix-oss:mcp-schema-budget -->\n' + formatMarkdownPrReport(report);
+      await writeFile(process.env['GITHUB_STEP_SUMMARY'], md, { encoding: 'utf8', flag: 'a' });
+    }
     if (outPath) {
       await mkdir(dirname(outPath), { recursive: true });
       await writeFile(outPath, rendered, 'utf8');
