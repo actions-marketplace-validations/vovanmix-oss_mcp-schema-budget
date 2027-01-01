@@ -231,7 +231,10 @@ var SarifBuilder = class {
       tool: {
         driver: {
           name: this.opts.toolName,
-          ...this.opts.toolVersion ? { version: this.opts.toolVersion, semanticVersion: this.opts.toolVersion } : {},
+          ...this.opts.toolVersion ? {
+            version: this.opts.toolVersion,
+            .../^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(this.opts.toolVersion) ? { semanticVersion: this.opts.toolVersion } : {}
+          } : {},
           ...this.opts.informationUri ? { informationUri: this.opts.informationUri } : {},
           ...this.opts.organization ? { organization: this.opts.organization } : {},
           ...rules.length > 0 ? { rules } : {}
@@ -264,6 +267,13 @@ var SarifBuilder = class {
     };
   }
 };
+function resolveEffectiveResultLevel(res, run, rulesById) {
+  if (res.level !== void 0)
+    return res.level;
+  const indexedRule = res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex] : void 0;
+  const rule = indexedRule ?? (res.ruleId ? rulesById ? rulesById.get(res.ruleId) : run.tool.driver.rules?.find((r) => r.id === res.ruleId) : void 0);
+  return rule?.defaultConfiguration?.level ?? "warning";
+}
 
 // node_modules/ci-report-kit/dist/junit.js
 var JUnitBuilder = class {
@@ -451,17 +461,18 @@ function sarifToJUnit(log, options) {
   const builder = new JUnitBuilder("SARIF Static Analysis");
   for (const run of log.runs) {
     const toolName = run.tool.driver.name;
+    const rulesById = new Map((run.tool.driver.rules ?? []).map((r) => [r.id, r]));
     const cases = [];
     const triggeredRules = /* @__PURE__ */ new Set();
     for (const res of run.results) {
       const effectiveRuleId = res.ruleId ?? (res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex]?.id : void 0) ?? "unknown-rule";
       triggeredRules.add(effectiveRuleId);
       const loc = res.locations?.[0]?.physicalLocation;
-      const uri = loc?.artifactLocation.uri;
+      const uri = loc?.artifactLocation?.uri;
       const line = loc?.region?.startLine;
       const col = loc?.region?.startColumn;
       const locLabel = uri ? `${uri}${line ? `:${line}` : ""}${col ? `:${col}` : ""}` : "global";
-      const level = res.level ?? "warning";
+      const level = resolveEffectiveResultLevel(res, run, rulesById);
       const isSuppressed = Boolean(res.suppressions && res.suppressions.length > 0);
       if (isSuppressed) {
         cases.push({
@@ -479,7 +490,7 @@ function sarifToJUnit(log, options) {
           `Rule: ${effectiveRuleId}`,
           `Severity: ${level}`,
           `Location: ${locLabel}`,
-          `Message: ${res.message.text}`
+          `Message: ${res.message?.text ?? res.message?.id ?? ""}`
         ];
         if (loc?.region?.snippet?.text) {
           detailsLines.push(`Snippet: ${loc.region.snippet.text}`);
@@ -491,7 +502,7 @@ function sarifToJUnit(log, options) {
           ...line !== void 0 ? { line } : {},
           failures: [
             {
-              message: res.message.text,
+              message: res.message?.text ?? res.message?.id ?? "",
               type: `${level}:${effectiveRuleId}`,
               details: detailsLines.join("\n")
             }
@@ -1556,6 +1567,142 @@ function isObj(val) {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
+// src/introspect.ts
+import { spawn } from "node:child_process";
+function splitCommand(cmdLine) {
+  const args = [];
+  let cur = "";
+  let inTok = false;
+  let quote = null;
+  for (let i = 0; i < cmdLine.length; i++) {
+    const ch = cmdLine[i];
+    if (quote) {
+      inTok = true;
+      if (ch === "\\" && quote === '"' && i + 1 < cmdLine.length) cur += cmdLine[++i];
+      else if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      inTok = true;
+    } else if (/\s/.test(ch)) {
+      if (inTok) {
+        args.push(cur);
+        cur = "";
+        inTok = false;
+      }
+    } else {
+      cur += ch;
+      inTok = true;
+    }
+  }
+  if (inTok) args.push(cur);
+  return args;
+}
+async function introspectStdioMcpTools(commandLine, timeoutMs = 15e3) {
+  const parts = splitCommand(commandLine);
+  if (parts.length === 0) throw new Error("Empty --stdio command");
+  const [cmd, ...args] = parts;
+  return await new Promise((resolve2, reject) => {
+    const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
+    let buf = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill("SIGTERM");
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for MCP tools/list from stdio command`));
+      }
+    }, timeoutMs);
+    const finish = (err, tools) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill("SIGTERM");
+      } catch {
+      }
+      if (err) reject(err);
+      else resolve2(tools ?? []);
+    };
+    child.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        nl = buf.indexOf("\n");
+        if (!line.startsWith("{")) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg["id"] === 1) {
+            child.stdin.write(
+              JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n" + JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n"
+            );
+          } else if (msg["id"] === 2) {
+            finish(void 0, extractToolsFromPayload(msg));
+            return;
+          }
+        } catch {
+        }
+      }
+    });
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "mcp-schema-budget", version: "0.1.3" }
+        }
+      }) + "\n"
+    );
+  });
+}
+async function introspectHttpMcpTools(url) {
+  const headers = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream"
+  };
+  const initRes = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "mcp-schema-budget", version: "0.1.3" }
+      }
+    })
+  });
+  const sessionId = initRes.headers.get("mcp-session-id");
+  if (sessionId) headers["Mcp-Session-Id"] = sessionId;
+  await initRes.text();
+  const listRes = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })
+  });
+  const raw = await listRes.text();
+  const contentType = listRes.headers.get("content-type") ?? "";
+  if (contentType.includes("text/event-stream")) {
+    const dataLines = raw.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
+    for (const d of dataLines) {
+      const parsed = JSON.parse(d);
+      if (parsed["id"] === 2 || parsed["result"]) {
+        return extractToolsFromPayload(parsed);
+      }
+    }
+  }
+  return extractToolsFromPayload(JSON.parse(raw));
+}
+
 // src/cli.ts
 var HELP = `mcp-schema-budget \u2014 Deterministic MCP tool-schema compatibility & token-budget CI gate
 
@@ -1574,9 +1721,11 @@ var CHECK_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--max-growth-tokens",
   "--max-growth-pct",
   "--dialects",
-  "--format"
+  "--format",
+  "--stdio",
+  "--url"
 ]);
-var SNAPSHOT_VALUE_FLAGS = /* @__PURE__ */ new Set(["-o", "--output"]);
+var SNAPSHOT_VALUE_FLAGS = /* @__PURE__ */ new Set(["-o", "--output", "--stdio", "--url"]);
 var VALID_FORMATS = /* @__PURE__ */ new Set(["markdown", "json", "sarif", "junit"]);
 var VALID_DIALECTS = new Set(ALL_DIALECTS);
 function normalizeArgv(args) {
@@ -1642,10 +1791,14 @@ async function runCli(argv) {
     }
     const allowedFlags = cmd === "check" ? CHECK_VALUE_FLAGS : SNAPSHOT_VALUE_FLAGS;
     const { positional, flags } = parseCommandArgs(argv.slice(1), allowedFlags);
-    const target = positional[0];
-    if (!target) throw new Error(`${cmd} requires a <tools.json> file path`);
-    const raw = await readFile(target, "utf8");
-    const tools = extractToolsFromPayload(JSON.parse(raw));
+    const stdioCmd = flags.get("--stdio");
+    const httpUrl = flags.get("--url");
+    const fileTarget = positional[0];
+    if (!fileTarget && !stdioCmd && !httpUrl) {
+      throw new Error(`${cmd} requires a <tools.json> path, --stdio "<cmd>", or --url "<http-url>"`);
+    }
+    const target = fileTarget ?? (stdioCmd ? `stdio:${stdioCmd}` : `http:${httpUrl}`);
+    const tools = stdioCmd ? await introspectStdioMcpTools(stdioCmd) : httpUrl ? await introspectHttpMcpTools(httpUrl) : extractToolsFromPayload(JSON.parse(await readFile(fileTarget, "utf8")));
     const outPath = flags.get("-o") ?? flags.get("--output");
     if (cmd === "snapshot") {
       const lock = createBudgetLockfile(tools);
@@ -1704,6 +1857,10 @@ async function runCli(argv) {
       rendered = serializeJUnit(budgetReportToJUnit(report, target));
     } else {
       rendered = formatMarkdownPrReport(report);
+    }
+    if (process.env["GITHUB_STEP_SUMMARY"]) {
+      const md = "<!-- vovanmix-oss:mcp-schema-budget -->\n" + formatMarkdownPrReport(report);
+      await writeFile(process.env["GITHUB_STEP_SUMMARY"], md, { encoding: "utf8", flag: "a" });
     }
     if (outPath) {
       await mkdir(dirname(outPath), { recursive: true });
