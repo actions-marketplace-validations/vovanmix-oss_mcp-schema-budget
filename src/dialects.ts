@@ -1,3 +1,4 @@
+import { MAX_SCHEMA_DEPTH } from './tokenizer.js';
 import type { ClientDialect, DialectIssue, McpToolDefinition } from './types.js';
 
 export const DEFAULT_DIALECTS: readonly ClientDialect[] = [
@@ -230,7 +231,7 @@ export function validateToolDialects(
     const defs = collectLocalDefinitions(schemaRoot);
     const visitingRefs = new Set<string>();
     const activeObjects = new WeakSet<object>();
-    const shallowestValidatedDepth = new WeakMap<object, number>();
+    const deepestValidatedDepth = new WeakMap<object, number>();
 
     const walk = (node: Record<string, unknown>, path: string, depth: number): void => {
       if (activeObjects.has(node)) {
@@ -244,11 +245,32 @@ export function validateToolDialects(
         });
         return;
       }
-      const prevDepth = shallowestValidatedDepth.get(node);
-      if (prevDepth !== undefined && (prevDepth <= depth || depth <= 5)) {
+      if (depth > MAX_SCHEMA_DEPTH) {
+        issues.push({
+          ruleId: 'MSB105',
+          dialect: 'mcp-2026-core',
+          severity: 'error',
+          toolName: tool.name,
+          schemaPath: path,
+          message: `Schema nesting depth exceeds maximum safe limit (${MAX_SCHEMA_DEPTH})`,
+        });
         return;
       }
+      const prevMaxDepth = deepestValidatedDepth.get(node);
+      if (prevMaxDepth !== undefined && depth <= prevMaxDepth) {
+        return;
+      }
+      const alreadyValidatedStructure = prevMaxDepth !== undefined;
+      deepestValidatedDepth.set(node, depth);
       activeObjects.add(node);
+
+      const pushNodeIssue = (issue: DialectIssue): void => {
+        if (!alreadyValidatedStructure) {
+          issues.push(issue);
+        } else if ((issue.ruleId === 'MSB306' || issue.ruleId === 'MSB401') && prevMaxDepth <= 5) {
+          issues.push(issue);
+        }
+      };
 
       try {
         // 1. $ref resolution, sibling keyword checks, and cycle detection
@@ -256,7 +278,7 @@ export function validateToolDialects(
           const ref = node['$ref'];
           const siblingKeys = Object.keys(node).filter((k) => k !== '$ref');
           if (enabled.has('openai-strict') && siblingKeys.length > 0) {
-            issues.push({
+            pushNodeIssue({
               ruleId: 'MSB305',
               dialect: 'openai-strict',
               severity: 'error',
@@ -271,7 +293,7 @@ export function validateToolDialects(
           const treeGeminiDialect: ClientDialect = enabled.has('google-gemini') ? 'google-gemini' : 'google-gemini-openapi';
           if (!isLocalPointer) {
             if (treeHasGemini || enabled.has('mcp-2026-core')) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: 'MSB101',
                 dialect: treeHasGemini ? treeGeminiDialect : 'mcp-2026-core',
                 severity: 'error',
@@ -284,7 +306,7 @@ export function validateToolDialects(
           }
 
           if (enabled.has('google-gemini-openapi')) {
-            issues.push({
+            pushNodeIssue({
               ruleId: 'MSB102',
               dialect: 'google-gemini-openapi',
               severity: 'error',
@@ -297,7 +319,7 @@ export function validateToolDialects(
           const target = defs.get(ref) ?? resolveJsonPointer(schemaRoot, ref);
           if (!target) {
             if (enabled.has('mcp-2026-core')) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: 'MSB103',
                 dialect: 'mcp-2026-core',
                 severity: 'error',
@@ -310,7 +332,7 @@ export function validateToolDialects(
           }
 
           if (visitingRefs.has(ref) || activeObjects.has(target)) {
-            issues.push({
+            pushNodeIssue({
               ruleId: 'MSB104',
               dialect: 'mcp-2026-core',
               severity: 'error',
@@ -330,7 +352,7 @@ export function validateToolDialects(
         if (enabled.has('google-gemini') || enabled.has('google-gemini-openapi')) {
           const gemD: ClientDialect = enabled.has('google-gemini') ? 'google-gemini' : 'google-gemini-openapi';
           if (node['patternProperties'] !== undefined) {
-            issues.push({
+            pushNodeIssue({
               ruleId: 'MSB201',
               dialect: gemD,
               severity: 'error',
@@ -340,7 +362,7 @@ export function validateToolDialects(
             });
           }
           if (Array.isArray(node['enum']) && node['enum'].length === 0) {
-            issues.push({
+            pushNodeIssue({
               ruleId: 'MSB202',
               dialect: gemD,
               severity: 'error',
@@ -353,7 +375,7 @@ export function validateToolDialects(
             enabled.has('google-gemini-openapi') &&
             (isPlainObj(node['additionalProperties']) || node['additionalProperties'] === true)
           ) {
-            issues.push({
+            pushNodeIssue({
               ruleId: 'MSB203',
               dialect: 'google-gemini-openapi',
               severity: 'error',
@@ -367,7 +389,7 @@ export function validateToolDialects(
         // 3. OpenAI strict forbidden keywords & nesting depth
         if (enabled.has('openai-strict')) {
           if (depth > 5) {
-            issues.push({
+            pushNodeIssue({
               ruleId: 'MSB306',
               dialect: 'openai-strict',
               severity: 'warning',
@@ -379,7 +401,7 @@ export function validateToolDialects(
           for (const kw of OPENAI_STRICT_FORBIDDEN_KEYWORDS) {
             if (node[kw] !== undefined) {
               if (depth === 1 && (kw === 'oneOf' || kw === 'allOf')) continue; // already reported by MSB005
-              issues.push({
+              pushNodeIssue({
                 ruleId: 'MSB303',
                 dialect: 'openai-strict',
                 severity: 'error',
@@ -397,7 +419,7 @@ export function validateToolDialects(
           for (const kw of ANTHROPIC_UNSUPPORTED_KEYWORDS) {
             if (node[kw] !== undefined) {
               if (depth === 1 && kw === 'oneOf') continue; // already reported by MSB005
-              issues.push({
+              pushNodeIssue({
                 ruleId: 'MSB403',
                 dialect: anthD,
                 severity: 'error',
@@ -408,7 +430,7 @@ export function validateToolDialects(
             }
           }
           if (typeof node['minItems'] === 'number' && node['minItems'] > 1) {
-            issues.push({
+            pushNodeIssue({
               ruleId: 'MSB403',
               dialect: anthD,
               severity: 'error',
@@ -418,7 +440,7 @@ export function validateToolDialects(
             });
           }
           if (node['anyOf'] !== undefined && (node['type'] !== undefined || node['properties'] !== undefined)) {
-            issues.push({
+            pushNodeIssue({
               ruleId: 'MSB404',
               dialect: anthD,
               severity: 'error',
@@ -430,7 +452,7 @@ export function validateToolDialects(
           if (enabled.has('anthropic-strict')) {
             const isObjHere = hasJsonType(node, 'object') || isPlainObj(node['properties']);
             if (isObjHere && node['additionalProperties'] !== false) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: 'MSB405',
                 dialect: 'anthropic-strict',
                 severity: 'error',
@@ -440,7 +462,7 @@ export function validateToolDialects(
               });
             }
           } else if (node['additionalProperties'] === true || isPlainObj(node['additionalProperties'])) {
-            issues.push({
+            pushNodeIssue({
               ruleId: 'MSB405',
               dialect: 'anthropic-claude',
               severity: 'warning',
@@ -464,7 +486,7 @@ export function validateToolDialects(
           if (enabled.has('mcp-2026-core')) {
             for (const r of reqList) {
               if (!Object.hasOwn(props, r)) {
-                issues.push({
+                pushNodeIssue({
                   ruleId: 'MSB006',
                   dialect: 'mcp-2026-core',
                   severity: 'error',
@@ -478,7 +500,7 @@ export function validateToolDialects(
 
           if (enabled.has('openai-strict')) {
             if (node['additionalProperties'] !== false) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: 'MSB301',
                 dialect: 'openai-strict',
                 severity: 'error',
@@ -489,7 +511,7 @@ export function validateToolDialects(
             }
             const missingFromRequired = propNames.filter((p) => !reqSet.has(p));
             if (missingFromRequired.length > 0) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: 'MSB302',
                 dialect: 'openai-strict',
                 severity: 'error',
@@ -509,7 +531,7 @@ export function validateToolDialects(
                 propSchema['$ref'] === undefined &&
                 (typeof propSchema['description'] !== 'string' || propSchema['description'].trim().length === 0)
               ) {
-                issues.push({
+                pushNodeIssue({
                   ruleId: 'MSB007',
                   dialect: 'mcp-2026-core',
                   severity: 'warning',
@@ -538,7 +560,7 @@ export function validateToolDialects(
                     ? 'anthropic-strict'
                     : undefined;
             if (strictArrayDialect) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: 'MSB008',
                 dialect: strictArrayDialect,
                 severity: 'error',
@@ -547,7 +569,7 @@ export function validateToolDialects(
                 message: 'Array schema is missing "items" (or non-empty "prefixItems"), which fails strict LLM function compilers',
               });
             } else if (enabled.has('mcp-2026-core')) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: 'MSB008',
                 dialect: 'mcp-2026-core',
                 severity: 'warning',
@@ -577,7 +599,7 @@ export function validateToolDialects(
         for (const comb of ['anyOf', 'oneOf', 'allOf'] as const) {
           if (Array.isArray(node[comb])) {
             if ((enabled.has('anthropic-claude') || enabled.has('anthropic-strict')) && depth > 5) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: 'MSB401',
                 dialect: 'anthropic-claude',
                 severity: 'warning',
@@ -615,8 +637,6 @@ export function validateToolDialects(
             }
           }
         }
-        const prev = shallowestValidatedDepth.get(node);
-        if (prev === undefined || depth < prev) shallowestValidatedDepth.set(node, depth);
       } finally {
         activeObjects.delete(node);
       }

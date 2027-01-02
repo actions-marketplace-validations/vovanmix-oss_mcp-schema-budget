@@ -6,8 +6,17 @@ branding:
   color: 'purple'
 inputs:
   tools-file:
-    description: 'Path to MCP tools/list JSON payload'
-    required: true
+    description: 'Path to MCP tools/list JSON payload (optional when stdio or url is provided)'
+    required: false
+    default: ''
+  stdio:
+    description: 'Optional MCP server stdio command to introspect live tools/list'
+    required: false
+    default: ''
+  url:
+    description: 'Optional MCP Streamable HTTP endpoint URL to introspect live tools/list'
+    required: false
+    default: ''
   baseline:
     description: 'Optional path to committed .mcp-budget.json lockfile'
     required: false
@@ -20,8 +29,24 @@ inputs:
     description: 'Optional max single-tool schema token budget'
     required: false
     default: ''
+  max-count:
+    description: 'Optional max number of tools exposed by the server'
+    required: false
+    default: ''
+  max-depth:
+    description: 'Optional max JSON Schema nesting depth per tool'
+    required: false
+    default: ''
+  max-growth-tokens:
+    description: 'Optional max absolute token growth over baseline'
+    required: false
+    default: ''
   max-growth-pct:
     description: 'Optional max percentage growth over baseline'
+    required: false
+    default: ''
+  dialects:
+    description: 'Optional comma-separated target dialects (mcp-2026-core,anthropic-claude,anthropic-strict,openai-strict,google-gemini,google-gemini-openapi)'
     required: false
     default: ''
   format:
@@ -39,10 +64,16 @@ runs:
       shell: bash
       env:
         MSB_TOOLS: ${{ inputs.tools-file }}
+        MSB_STDIO: ${{ inputs.stdio }}
+        MSB_URL: ${{ inputs.url }}
         MSB_BASE: ${{ inputs.baseline }}
         MSB_MAX_TOTAL: ${{ inputs.max-total }}
         MSB_MAX_TOOL: ${{ inputs.max-tool }}
+        MSB_MAX_COUNT: ${{ inputs.max-count }}
+        MSB_MAX_DEPTH: ${{ inputs.max-depth }}
+        MSB_MAX_GROWTH_TOKENS: ${{ inputs.max-growth-tokens }}
         MSB_MAX_PCT: ${{ inputs.max-growth-pct }}
+        MSB_DIALECTS: ${{ inputs.dialects }}
         MSB_FMT: ${{ inputs.format }}
         MSB_OUT: ${{ inputs.output }}
       run: |
@@ -55,10 +86,18 @@ runs:
           fi
           CLI_ENTRY="${{ github.action_path }}/dist/cli.js"
         fi
-        ARGS=("check" "$MSB_TOOLS" "--format" "$MSB_FMT")
+        ARGS=("check")
+        [ -n "$MSB_TOOLS" ] && ARGS+=("$MSB_TOOLS")
+        [ -n "$MSB_STDIO" ] && ARGS+=("--stdio" "$MSB_STDIO")
+        [ -n "$MSB_URL" ] && ARGS+=("--url" "$MSB_URL")
+        ARGS+=("--format" "$MSB_FMT")
         [ -n "$MSB_BASE" ] && ARGS+=("--baseline" "$MSB_BASE")
         [ -n "$MSB_MAX_TOTAL" ] && ARGS+=("--max-total" "$MSB_MAX_TOTAL")
         [ -n "$MSB_MAX_TOOL" ] && ARGS+=("--max-tool" "$MSB_MAX_TOOL")
+        [ -n "$MSB_MAX_COUNT" ] && ARGS+=("--max-count" "$MSB_MAX_COUNT")
+        [ -n "$MSB_MAX_DEPTH" ] && ARGS+=("--max-depth" "$MSB_MAX_DEPTH")
+        [ -n "$MSB_MAX_GROWTH_TOKENS" ] && ARGS+=("--max-growth-tokens" "$MSB_MAX_GROWTH_TOKENS")
         [ -n "$MSB_MAX_PCT" ] && ARGS+=("--max-growth-pct" "$MSB_MAX_PCT")
+        [ -n "$MSB_DIALECTS" ] && ARGS+=("--dialects" "$MSB_DIALECTS")
         [ -n "$MSB_OUT" ] && ARGS+=("-o" "$MSB_OUT")
         node "$CLI_ENTRY" "${ARGS[@]}"

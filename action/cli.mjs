@@ -524,6 +524,151 @@ function sarifToJUnit(log, options) {
   return builder.build();
 }
 
+// src/tokenizer.ts
+var MAX_SCHEMA_DEPTH = 128;
+var IDENTIFIER_SPLIT_RE = /([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])|[_\-./:\\]+/g;
+var TOKEN_CHUNK_RE = /[A-Za-z]+|\d{1,3}|[^\sA-Za-z\d]/g;
+function compareCodePoint(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+function canonicalJsonStringify(value) {
+  const stack = /* @__PURE__ */ new Set();
+  const serialize = (val, depth) => {
+    if (val === null || val === void 0) return "null";
+    if (typeof val === "boolean" || typeof val === "number") {
+      return Number.isFinite(val) || typeof val === "boolean" ? JSON.stringify(val) : "null";
+    }
+    if (typeof val === "string") return JSON.stringify(val);
+    if (typeof val !== "object") return JSON.stringify(String(val));
+    if (stack.has(val)) {
+      throw new TypeError("Cannot serialize circular object reference in MCP tool schema");
+    }
+    if (depth > MAX_SCHEMA_DEPTH) {
+      throw new RangeError(`MCP tool schema exceeds maximum nesting depth (${MAX_SCHEMA_DEPTH})`);
+    }
+    stack.add(val);
+    try {
+      if (Array.isArray(val)) {
+        return `[${val.map((item) => serialize(item, depth + 1)).join(",")}]`;
+      }
+      const rec = val;
+      const keys = Object.keys(rec).filter((k) => rec[k] !== void 0).sort(compareCodePoint);
+      return `{${keys.map((k) => `${JSON.stringify(k)}:${serialize(rec[k], depth + 1)}`).join(",")}}`;
+    } finally {
+      stack.delete(val);
+    }
+  };
+  return serialize(value, 1);
+}
+function estimateTextTokens(text) {
+  if (!text) return 0;
+  const normalized = text.replace(IDENTIFIER_SPLIT_RE, (_m, a, b, c, d) => {
+    if (a && b) return `${a} ${b}`;
+    if (c && d) return `${c} ${d}`;
+    return " ";
+  });
+  const chunks = normalized.match(TOKEN_CHUNK_RE);
+  if (!chunks) return 0;
+  let tokens = 0;
+  for (const chunk of chunks) {
+    if (/^[A-Za-z]+$/.test(chunk)) {
+      tokens += chunk.length <= 5 ? 1 : Math.ceil(chunk.length / 4.5);
+    } else {
+      tokens += 1;
+    }
+  }
+  const utf8Bytes = new TextEncoder().encode(text).byteLength;
+  const extraUtf8Bytes = Math.max(0, utf8Bytes - text.length);
+  tokens += Math.ceil(extraUtf8Bytes / 2);
+  return tokens;
+}
+function estimateJsonSchemaTokens(schema) {
+  if (!schema) return 0;
+  const compact = canonicalJsonStringify(schema);
+  return estimateTextTokens(compact);
+}
+var SINGLE_SCHEMA_KEYWORDS = /* @__PURE__ */ new Set([
+  "items",
+  "additionalProperties",
+  "not",
+  "if",
+  "then",
+  "else",
+  "contains",
+  "propertyNames",
+  "unevaluatedProperties",
+  "unevaluatedItems"
+]);
+var ARRAY_SCHEMA_KEYWORDS = /* @__PURE__ */ new Set(["anyOf", "oneOf", "allOf", "prefixItems"]);
+var DEF_MAP_KEYWORDS = /* @__PURE__ */ new Set(["$defs", "definitions", "dependentSchemas"]);
+var PROP_MAP_KEYWORDS = /* @__PURE__ */ new Set(["properties", "patternProperties"]);
+function measureSchemaStats(schema) {
+  let propertyCount = 0;
+  let maxDepth = 0;
+  const seen = /* @__PURE__ */ new WeakSet();
+  const work = [{ node: schema, depth: 1 }];
+  while (work.length > 0) {
+    const { node, depth } = work.pop();
+    if (typeof node !== "object" || node === null) continue;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    if (depth > maxDepth) maxDepth = depth;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        work.push({ node: item, depth: depth + 1 });
+      }
+      continue;
+    }
+    const rec = node;
+    for (const [k, val] of Object.entries(rec)) {
+      if (PROP_MAP_KEYWORDS.has(k)) {
+        if (typeof val === "object" && val !== null && !Array.isArray(val)) {
+          for (const propSchema of Object.values(val)) {
+            propertyCount++;
+            work.push({ node: propSchema, depth: depth + 1 });
+          }
+        }
+      } else if (SINGLE_SCHEMA_KEYWORDS.has(k)) {
+        work.push({ node: val, depth: depth + 1 });
+      } else if (ARRAY_SCHEMA_KEYWORDS.has(k)) {
+        if (Array.isArray(val)) {
+          for (const branch of val) {
+            work.push({ node: branch, depth: depth + 1 });
+          }
+        }
+      } else if (DEF_MAP_KEYWORDS.has(k)) {
+        if (typeof val === "object" && val !== null && !Array.isArray(val)) {
+          for (const defVal of Object.values(val)) {
+            work.push({ node: defVal, depth: depth + 1 });
+          }
+        }
+      }
+    }
+  }
+  return { propertyCount, maxDepth };
+}
+function measureToolTokens(tool) {
+  const validInput = typeof tool.inputSchema === "object" && tool.inputSchema !== null && !Array.isArray(tool.inputSchema) ? tool.inputSchema : void 0;
+  const validOutput = typeof tool.outputSchema === "object" && tool.outputSchema !== null && !Array.isArray(tool.outputSchema) ? tool.outputSchema : void 0;
+  const nameTokens = Math.max(1, estimateTextTokens(tool.name));
+  const descriptionTokens = estimateTextTokens(tool.description ?? "");
+  const inputSchemaTokens = estimateJsonSchemaTokens(validInput);
+  const outputSchemaTokens = estimateJsonSchemaTokens(validOutput);
+  const framingOverheadTokens = 12;
+  const stats = validInput ? measureSchemaStats(validInput) : { propertyCount: 0, maxDepth: 0 };
+  return {
+    name: tool.name,
+    nameTokens,
+    descriptionTokens,
+    inputSchemaTokens,
+    outputSchemaTokens,
+    framingOverheadTokens,
+    totalTokens: nameTokens + descriptionTokens + inputSchemaTokens + outputSchemaTokens + framingOverheadTokens,
+    propertyCount: stats.propertyCount,
+    maxDepth: stats.maxDepth
+  };
+}
+
 // src/dialects.ts
 var DEFAULT_DIALECTS = [
   "mcp-2026-core",
@@ -720,7 +865,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
     const defs = collectLocalDefinitions(schemaRoot);
     const visitingRefs = /* @__PURE__ */ new Set();
     const activeObjects = /* @__PURE__ */ new WeakSet();
-    const shallowestValidatedDepth = /* @__PURE__ */ new WeakMap();
+    const deepestValidatedDepth = /* @__PURE__ */ new WeakMap();
     const walk = (node, path, depth) => {
       if (activeObjects.has(node)) {
         issues.push({
@@ -733,17 +878,37 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
         });
         return;
       }
-      const prevDepth = shallowestValidatedDepth.get(node);
-      if (prevDepth !== void 0 && (prevDepth <= depth || depth <= 5)) {
+      if (depth > MAX_SCHEMA_DEPTH) {
+        issues.push({
+          ruleId: "MSB105",
+          dialect: "mcp-2026-core",
+          severity: "error",
+          toolName: tool.name,
+          schemaPath: path,
+          message: `Schema nesting depth exceeds maximum safe limit (${MAX_SCHEMA_DEPTH})`
+        });
         return;
       }
+      const prevMaxDepth = deepestValidatedDepth.get(node);
+      if (prevMaxDepth !== void 0 && depth <= prevMaxDepth) {
+        return;
+      }
+      const alreadyValidatedStructure = prevMaxDepth !== void 0;
+      deepestValidatedDepth.set(node, depth);
       activeObjects.add(node);
+      const pushNodeIssue = (issue) => {
+        if (!alreadyValidatedStructure) {
+          issues.push(issue);
+        } else if ((issue.ruleId === "MSB306" || issue.ruleId === "MSB401") && prevMaxDepth <= 5) {
+          issues.push(issue);
+        }
+      };
       try {
         if (typeof node["$ref"] === "string") {
           const ref = node["$ref"];
           const siblingKeys = Object.keys(node).filter((k) => k !== "$ref");
           if (enabled.has("openai-strict") && siblingKeys.length > 0) {
-            issues.push({
+            pushNodeIssue({
               ruleId: "MSB305",
               dialect: "openai-strict",
               severity: "error",
@@ -757,7 +922,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
           const treeGeminiDialect = enabled.has("google-gemini") ? "google-gemini" : "google-gemini-openapi";
           if (!isLocalPointer) {
             if (treeHasGemini || enabled.has("mcp-2026-core")) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: "MSB101",
                 dialect: treeHasGemini ? treeGeminiDialect : "mcp-2026-core",
                 severity: "error",
@@ -769,7 +934,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
             return;
           }
           if (enabled.has("google-gemini-openapi")) {
-            issues.push({
+            pushNodeIssue({
               ruleId: "MSB102",
               dialect: "google-gemini-openapi",
               severity: "error",
@@ -781,7 +946,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
           const target = defs.get(ref) ?? resolveJsonPointer(schemaRoot, ref);
           if (!target) {
             if (enabled.has("mcp-2026-core")) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: "MSB103",
                 dialect: "mcp-2026-core",
                 severity: "error",
@@ -793,7 +958,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
             return;
           }
           if (visitingRefs.has(ref) || activeObjects.has(target)) {
-            issues.push({
+            pushNodeIssue({
               ruleId: "MSB104",
               dialect: "mcp-2026-core",
               severity: "error",
@@ -810,7 +975,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
         if (enabled.has("google-gemini") || enabled.has("google-gemini-openapi")) {
           const gemD = enabled.has("google-gemini") ? "google-gemini" : "google-gemini-openapi";
           if (node["patternProperties"] !== void 0) {
-            issues.push({
+            pushNodeIssue({
               ruleId: "MSB201",
               dialect: gemD,
               severity: "error",
@@ -820,7 +985,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
             });
           }
           if (Array.isArray(node["enum"]) && node["enum"].length === 0) {
-            issues.push({
+            pushNodeIssue({
               ruleId: "MSB202",
               dialect: gemD,
               severity: "error",
@@ -830,7 +995,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
             });
           }
           if (enabled.has("google-gemini-openapi") && (isPlainObj(node["additionalProperties"]) || node["additionalProperties"] === true)) {
-            issues.push({
+            pushNodeIssue({
               ruleId: "MSB203",
               dialect: "google-gemini-openapi",
               severity: "error",
@@ -842,7 +1007,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
         }
         if (enabled.has("openai-strict")) {
           if (depth > 5) {
-            issues.push({
+            pushNodeIssue({
               ruleId: "MSB306",
               dialect: "openai-strict",
               severity: "warning",
@@ -854,7 +1019,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
           for (const kw of OPENAI_STRICT_FORBIDDEN_KEYWORDS) {
             if (node[kw] !== void 0) {
               if (depth === 1 && (kw === "oneOf" || kw === "allOf")) continue;
-              issues.push({
+              pushNodeIssue({
                 ruleId: "MSB303",
                 dialect: "openai-strict",
                 severity: "error",
@@ -870,7 +1035,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
           for (const kw of ANTHROPIC_UNSUPPORTED_KEYWORDS) {
             if (node[kw] !== void 0) {
               if (depth === 1 && kw === "oneOf") continue;
-              issues.push({
+              pushNodeIssue({
                 ruleId: "MSB403",
                 dialect: anthD,
                 severity: "error",
@@ -881,7 +1046,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
             }
           }
           if (typeof node["minItems"] === "number" && node["minItems"] > 1) {
-            issues.push({
+            pushNodeIssue({
               ruleId: "MSB403",
               dialect: anthD,
               severity: "error",
@@ -891,7 +1056,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
             });
           }
           if (node["anyOf"] !== void 0 && (node["type"] !== void 0 || node["properties"] !== void 0)) {
-            issues.push({
+            pushNodeIssue({
               ruleId: "MSB404",
               dialect: anthD,
               severity: "error",
@@ -903,7 +1068,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
           if (enabled.has("anthropic-strict")) {
             const isObjHere = hasJsonType(node, "object") || isPlainObj(node["properties"]);
             if (isObjHere && node["additionalProperties"] !== false) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: "MSB405",
                 dialect: "anthropic-strict",
                 severity: "error",
@@ -913,7 +1078,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
               });
             }
           } else if (node["additionalProperties"] === true || isPlainObj(node["additionalProperties"])) {
-            issues.push({
+            pushNodeIssue({
               ruleId: "MSB405",
               dialect: "anthropic-claude",
               severity: "warning",
@@ -932,7 +1097,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
           if (enabled.has("mcp-2026-core")) {
             for (const r of reqList) {
               if (!Object.hasOwn(props, r)) {
-                issues.push({
+                pushNodeIssue({
                   ruleId: "MSB006",
                   dialect: "mcp-2026-core",
                   severity: "error",
@@ -945,7 +1110,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
           }
           if (enabled.has("openai-strict")) {
             if (node["additionalProperties"] !== false) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: "MSB301",
                 dialect: "openai-strict",
                 severity: "error",
@@ -956,7 +1121,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
             }
             const missingFromRequired = propNames.filter((p) => !reqSet.has(p));
             if (missingFromRequired.length > 0) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: "MSB302",
                 dialect: "openai-strict",
                 severity: "error",
@@ -969,7 +1134,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
           for (const [propName, propSchema] of Object.entries(props)) {
             if (isPlainObj(propSchema)) {
               if (enforceDescriptionChecks && requireDescriptions && enabled.has("mcp-2026-core") && propSchema["$ref"] === void 0 && (typeof propSchema["description"] !== "string" || propSchema["description"].trim().length === 0)) {
-                issues.push({
+                pushNodeIssue({
                   ruleId: "MSB007",
                   dialect: "mcp-2026-core",
                   severity: "warning",
@@ -988,7 +1153,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
           if (!hasItems && !hasPrefixItems) {
             const strictArrayDialect = enabled.has("openai-strict") ? "openai-strict" : enabled.has("google-gemini") ? "google-gemini" : enabled.has("google-gemini-openapi") ? "google-gemini-openapi" : enabled.has("anthropic-strict") ? "anthropic-strict" : void 0;
             if (strictArrayDialect) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: "MSB008",
                 dialect: strictArrayDialect,
                 severity: "error",
@@ -997,7 +1162,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
                 message: 'Array schema is missing "items" (or non-empty "prefixItems"), which fails strict LLM function compilers'
               });
             } else if (enabled.has("mcp-2026-core")) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: "MSB008",
                 dialect: "mcp-2026-core",
                 severity: "warning",
@@ -1024,7 +1189,7 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
         for (const comb of ["anyOf", "oneOf", "allOf"]) {
           if (Array.isArray(node[comb])) {
             if ((enabled.has("anthropic-claude") || enabled.has("anthropic-strict")) && depth > 5) {
-              issues.push({
+              pushNodeIssue({
                 ruleId: "MSB401",
                 dialect: "anthropic-claude",
                 severity: "warning",
@@ -1060,8 +1225,6 @@ function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescript
             }
           }
         }
-        const prev = shallowestValidatedDepth.get(node);
-        if (prev === void 0 || depth < prev) shallowestValidatedDepth.set(node, depth);
       } finally {
         activeObjects.delete(node);
       }
@@ -1105,126 +1268,8 @@ function isPlainObj(val) {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
-// src/tokenizer.ts
-var IDENTIFIER_SPLIT_RE = /([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])|[_\-./:\\]+/g;
-var TOKEN_CHUNK_RE = /[A-Za-z]+|\d{1,3}|[^\sA-Za-z\d]/g;
-function canonicalJsonStringify(value) {
-  const stack = /* @__PURE__ */ new Set();
-  const serialize = (val) => {
-    if (val === null || val === void 0) return "null";
-    if (typeof val === "boolean" || typeof val === "number") {
-      return Number.isFinite(val) || typeof val === "boolean" ? JSON.stringify(val) : "null";
-    }
-    if (typeof val === "string") return JSON.stringify(val);
-    if (typeof val !== "object") return JSON.stringify(String(val));
-    if (stack.has(val)) {
-      throw new TypeError("Cannot serialize circular object reference in MCP tool schema");
-    }
-    stack.add(val);
-    try {
-      if (Array.isArray(val)) {
-        return `[${val.map((item) => serialize(item)).join(",")}]`;
-      }
-      const rec = val;
-      const keys = Object.keys(rec).filter((k) => rec[k] !== void 0).sort();
-      return `{${keys.map((k) => `${JSON.stringify(k)}:${serialize(rec[k])}`).join(",")}}`;
-    } finally {
-      stack.delete(val);
-    }
-  };
-  return serialize(value);
-}
-function estimateTextTokens(text) {
-  if (!text) return 0;
-  const normalized = text.replace(IDENTIFIER_SPLIT_RE, (_m, a, b, c, d) => {
-    if (a && b) return `${a} ${b}`;
-    if (c && d) return `${c} ${d}`;
-    return " ";
-  });
-  const chunks = normalized.match(TOKEN_CHUNK_RE);
-  if (!chunks) return 0;
-  let tokens = 0;
-  for (const chunk of chunks) {
-    if (/^[A-Za-z]+$/.test(chunk)) {
-      tokens += chunk.length <= 5 ? 1 : Math.ceil(chunk.length / 4.5);
-    } else {
-      tokens += 1;
-    }
-  }
-  const utf8Bytes = new TextEncoder().encode(text).byteLength;
-  const extraUtf8Bytes = Math.max(0, utf8Bytes - text.length);
-  tokens += Math.ceil(extraUtf8Bytes / 2);
-  return tokens;
-}
-function estimateJsonSchemaTokens(schema) {
-  if (!schema) return 0;
-  const compact = canonicalJsonStringify(schema);
-  return estimateTextTokens(compact);
-}
-function measureSchemaStats(schema) {
-  let propertyCount = 0;
-  let maxDepth = 0;
-  const seen = /* @__PURE__ */ new WeakSet();
-  const walk = (node, depth) => {
-    if (typeof node !== "object" || node === null) return;
-    if (seen.has(node)) return;
-    seen.add(node);
-    if (depth > maxDepth) maxDepth = depth;
-    if (Array.isArray(node)) {
-      for (const item of node) walk(item, depth + 1);
-      return;
-    }
-    const rec = node;
-    if (typeof rec["properties"] === "object" && rec["properties"] !== null && !Array.isArray(rec["properties"])) {
-      const props = rec["properties"];
-      for (const val of Object.values(props)) {
-        propertyCount++;
-        walk(val, depth + 1);
-      }
-    }
-    for (const [k, val] of Object.entries(rec)) {
-      if (k === "properties") continue;
-      if (k === "items" || k === "additionalProperties" || k === "not") {
-        walk(val, depth + 1);
-      } else if (k === "anyOf" || k === "oneOf" || k === "allOf" || k === "prefixItems") {
-        if (Array.isArray(val)) {
-          for (const branch of val) walk(branch, depth + 1);
-        }
-      } else if (k === "$defs" || k === "definitions") {
-        if (typeof val === "object" && val !== null) {
-          for (const defVal of Object.values(val)) {
-            walk(defVal, depth + 1);
-          }
-        }
-      }
-    }
-  };
-  walk(schema, 1);
-  return { propertyCount, maxDepth };
-}
-function measureToolTokens(tool) {
-  const validInput = typeof tool.inputSchema === "object" && tool.inputSchema !== null && !Array.isArray(tool.inputSchema) ? tool.inputSchema : void 0;
-  const validOutput = typeof tool.outputSchema === "object" && tool.outputSchema !== null && !Array.isArray(tool.outputSchema) ? tool.outputSchema : void 0;
-  const nameTokens = Math.max(1, estimateTextTokens(tool.name));
-  const descriptionTokens = estimateTextTokens(tool.description ?? "");
-  const inputSchemaTokens = estimateJsonSchemaTokens(validInput);
-  const outputSchemaTokens = estimateJsonSchemaTokens(validOutput);
-  const framingOverheadTokens = 12;
-  const stats = validInput ? measureSchemaStats(validInput) : { propertyCount: 0, maxDepth: 0 };
-  return {
-    name: tool.name,
-    nameTokens,
-    descriptionTokens,
-    inputSchemaTokens,
-    outputSchemaTokens,
-    framingOverheadTokens,
-    totalTokens: nameTokens + descriptionTokens + inputSchemaTokens + outputSchemaTokens + framingOverheadTokens,
-    propertyCount: stats.propertyCount,
-    maxDepth: stats.maxDepth
-  };
-}
-
 // src/budget.ts
+var MCP_SCHEMA_BUDGET_VERSION = "0.1.3";
 function extractToolsFromPayload(payload) {
   let rawList;
   if (Array.isArray(payload)) {
@@ -1250,12 +1295,13 @@ function extractToolsFromPayload(payload) {
       ...typeof entry["description"] === "string" ? { description: entry["description"] } : {},
       inputSchema,
       ...isObj(entry["outputSchema"]) ? { outputSchema: entry["outputSchema"] } : {},
-      ...isObj(entry["annotations"]) ? { annotations: entry["annotations"] } : {}
+      ...isObj(entry["annotations"]) ? { annotations: entry["annotations"] } : {},
+      ...isObj(entry["_meta"]) ? { _meta: entry["_meta"] } : {}
     };
   });
 }
 function createBudgetLockfile(tools) {
-  const sorted = [...tools].sort((a, b) => a.name.localeCompare(b.name));
+  const sorted = [...tools].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   const entries = /* @__PURE__ */ Object.create(null);
   let totalTokens = 0;
   for (const tool of sorted) {
@@ -1271,7 +1317,7 @@ function createBudgetLockfile(tools) {
         })
       );
     } catch (err) {
-      if (err instanceof TypeError) {
+      if (err instanceof TypeError || err instanceof RangeError) {
         measured = {
           name: tool.name,
           nameTokens: 1,
@@ -1283,7 +1329,7 @@ function createBudgetLockfile(tools) {
           propertyCount: 0,
           maxDepth: 0
         };
-        schemaHash = "circular-schema-error";
+        schemaHash = err instanceof RangeError ? "excessive-depth-error" : "circular-schema-error";
       } else {
         throw err;
       }
@@ -1373,10 +1419,11 @@ function checkSchemaBudget(tools, policy = {}, baseline) {
     try {
       return measureToolTokens(t);
     } catch (err) {
-      if (err instanceof TypeError) {
-        if (!dialectIssues.some((d) => d.toolName === t.name && d.ruleId === "MSB104")) {
+      if (err instanceof TypeError || err instanceof RangeError) {
+        const ruleId = err instanceof RangeError ? "MSB105" : "MSB104";
+        if (!dialectIssues.some((d) => d.toolName === t.name && d.ruleId === ruleId)) {
           dialectIssues.push({
-            ruleId: "MSB104",
+            ruleId,
             dialect: "mcp-2026-core",
             severity: "error",
             toolName: t.name,
@@ -1476,6 +1523,9 @@ function checkSchemaBudget(tools, policy = {}, baseline) {
     ...diff ? { diff } : {}
   };
 }
+function escapeMdInline(raw) {
+  return raw.replace(/\r?\n/g, " ").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\|/g, "\\|").replace(/`/g, "'");
+}
 function formatMarkdownPrReport(report) {
   const statusBadge = report.passed ? "PASSED" : "FAILED";
   const lines = [
@@ -1495,17 +1545,17 @@ function formatMarkdownPrReport(report) {
   lines.push("|---|---:|---:|---:|---:|---:|");
   for (const t of [...report.tools].sort((a, b) => b.totalTokens - a.totalTokens)) {
     lines.push(
-      `| \`${t.name}\` | ${t.totalTokens} | ${t.inputSchemaTokens + t.outputSchemaTokens} | ${t.descriptionTokens} | ${t.propertyCount} | ${t.maxDepth} |`
+      `| \`${escapeMdInline(t.name)}\` | ${t.totalTokens} | ${t.inputSchemaTokens + t.outputSchemaTokens} | ${t.descriptionTokens} | ${t.propertyCount} | ${t.maxDepth} |`
     );
   }
   if (report.budgetViolations.length > 0 || report.dialectIssues.length > 0) {
     lines.push("", "### Findings");
     for (const b of report.budgetViolations) {
-      lines.push(`- **[${b.severity.toUpperCase()}] \`${b.ruleId}\`**: ${b.message}`);
+      lines.push(`- **[${b.severity.toUpperCase()}] \`${escapeMdInline(b.ruleId)}\`**: ${escapeMdInline(b.message)}`);
     }
     for (const d of report.dialectIssues) {
       lines.push(
-        `- **[${d.severity.toUpperCase()}] \`${d.ruleId}\` (${d.dialect})** on \`${d.toolName}\` (\`${d.schemaPath}\`): ${d.message}`
+        `- **[${d.severity.toUpperCase()}] \`${escapeMdInline(d.ruleId)}\` (${d.dialect})** on \`${escapeMdInline(d.toolName)}\` (\`${escapeMdInline(d.schemaPath)}\`): ${escapeMdInline(d.message)}`
       );
     }
   }
@@ -1514,7 +1564,7 @@ function formatMarkdownPrReport(report) {
 function budgetReportToSarif(report, sourceFile = "mcp-tools.json") {
   const builder = new SarifBuilder({
     toolName: "mcp-schema-budget",
-    toolVersion: "0.1.2",
+    toolVersion: MCP_SCHEMA_BUDGET_VERSION,
     informationUri: "https://github.com/vovanmix-oss/mcp-schema-budget"
   });
   for (const b of report.budgetViolations) {
@@ -1584,6 +1634,9 @@ function splitCommand(cmdLine) {
       inTok = true;
     }
   }
+  if (quote) {
+    throw new Error(`Unterminated ${quote} quote in --stdio command`);
+  }
   if (inTok) args.push(cur);
   return args;
 }
@@ -1595,10 +1648,16 @@ async function introspectStdioMcpTools(commandLine, timeoutMs = 15e3) {
     const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
     let buf = "";
     let settled = false;
+    child.stderr.resume();
+    child.stdin.on("error", () => {
+    });
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
-        child.kill("SIGTERM");
+        try {
+          child.kill("SIGTERM");
+        } catch {
+        }
         reject(new Error(`Timed out after ${timeoutMs}ms waiting for MCP tools/list from stdio command`));
       }
     }, timeoutMs);
@@ -1614,6 +1673,9 @@ async function introspectStdioMcpTools(commandLine, timeoutMs = 15e3) {
       else resolve2(tools ?? []);
     };
     child.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    child.once("close", (code, signal) => {
+      finish(new Error(`MCP stdio process exited before tools/list (code=${String(code)}, signal=${String(signal)})`));
+    });
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       buf += chunk;
@@ -1630,7 +1692,15 @@ async function introspectStdioMcpTools(commandLine, timeoutMs = 15e3) {
               JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n" + JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n"
             );
           } else if (msg["id"] === 2) {
-            finish(void 0, extractToolsFromPayload(msg));
+            if (msg["error"]) {
+              finish(new Error(`MCP stdio tools/list returned JSON-RPC error: ${JSON.stringify(msg["error"])}`));
+              return;
+            }
+            try {
+              finish(void 0, extractToolsFromPayload(msg));
+            } catch (extractErr) {
+              finish(extractErr instanceof Error ? extractErr : new Error(String(extractErr)));
+            }
             return;
           }
         } catch {
@@ -1645,13 +1715,13 @@ async function introspectStdioMcpTools(commandLine, timeoutMs = 15e3) {
         params: {
           protocolVersion: "2025-11-25",
           capabilities: {},
-          clientInfo: { name: "mcp-schema-budget", version: "0.1.3" }
+          clientInfo: { name: "mcp-schema-budget", version: MCP_SCHEMA_BUDGET_VERSION }
         }
       }) + "\n"
     );
   });
 }
-async function introspectHttpMcpTools(url) {
+async function introspectHttpMcpTools(url, timeoutMs = 15e3) {
   const headers = {
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream"
@@ -1659,6 +1729,7 @@ async function introspectHttpMcpTools(url) {
   const initRes = await fetch(url, {
     method: "POST",
     headers,
+    signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: 1,
@@ -1666,38 +1737,58 @@ async function introspectHttpMcpTools(url) {
       params: {
         protocolVersion: "2025-11-25",
         capabilities: {},
-        clientInfo: { name: "mcp-schema-budget", version: "0.1.3" }
+        clientInfo: { name: "mcp-schema-budget", version: MCP_SCHEMA_BUDGET_VERSION }
       }
     })
   });
+  if (!initRes.ok) {
+    throw new Error(`MCP HTTP initialize failed with HTTP ${initRes.status}`);
+  }
   const sessionId = initRes.headers.get("mcp-session-id");
   if (sessionId) headers["Mcp-Session-Id"] = sessionId;
   await initRes.text();
   const listRes = await fetch(url, {
     method: "POST",
     headers,
+    signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })
   });
+  if (!listRes.ok) {
+    throw new Error(`MCP HTTP tools/list failed with HTTP ${listRes.status}`);
+  }
   const raw = await listRes.text();
-  const contentType = listRes.headers.get("content-type") ?? "";
+  const contentType = (listRes.headers.get("content-type") ?? "").toLowerCase();
   if (contentType.includes("text/event-stream")) {
-    const dataLines = raw.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
+    const dataLines = raw.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter((d) => d.length > 0 && d !== "[DONE]");
     for (const d of dataLines) {
-      const parsed = JSON.parse(d);
+      let parsed;
+      try {
+        parsed = JSON.parse(d);
+      } catch {
+        continue;
+      }
+      if (parsed["id"] === 2 && parsed["error"]) {
+        throw new Error(`MCP HTTP tools/list returned JSON-RPC error: ${JSON.stringify(parsed["error"])}`);
+      }
       if (parsed["id"] === 2 || parsed["result"]) {
         return extractToolsFromPayload(parsed);
       }
     }
+    throw new Error("MCP HTTP SSE stream ended without a tools/list JSON-RPC response");
   }
-  return extractToolsFromPayload(JSON.parse(raw));
+  const parsedJson = JSON.parse(raw);
+  if (parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson) && parsedJson["error"]) {
+    throw new Error(`MCP HTTP tools/list returned JSON-RPC error: ${JSON.stringify(parsedJson["error"])}`);
+  }
+  return extractToolsFromPayload(parsedJson);
 }
 
 // src/cli.ts
-var HELP = `mcp-schema-budget \u2014 Deterministic MCP tool-schema compatibility & token-budget CI gate
+var HELP = `mcp-schema-budget v${MCP_SCHEMA_BUDGET_VERSION} \u2014 Deterministic MCP tool-schema compatibility & token-budget CI gate
 
 Usage:
-  mcp-schema-budget check <tools.json> [--baseline <.mcp-budget.json>] [--max-total <tokens>] [--max-tool <tokens>] [--max-count <tools>] [--max-depth <depth>] [--max-growth-tokens <tokens>] [--max-growth-pct <pct>] [--dialects mcp-2026-core,anthropic-claude,anthropic-strict,openai-strict,google-gemini,google-gemini-openapi] [--format markdown|json|sarif|junit] [-o <out>]
-  mcp-schema-budget snapshot <tools.json> [-o .mcp-budget.json]
+  mcp-schema-budget check [<tools.json>] [--stdio "<cmd>" | --url <mcp-url>] [--baseline <.mcp-budget.json>] [--max-total <tokens>] [--max-tool <tokens>] [--max-count <tools>] [--max-depth <depth>] [--max-growth-tokens <tokens>] [--max-growth-pct <pct>] [--dialects mcp-2026-core,anthropic-claude,anthropic-strict,openai-strict,google-gemini,google-gemini-openapi] [--format markdown|json|sarif|junit] [--json] [-o <out>]
+  mcp-schema-budget snapshot [<tools.json>] [--stdio "<cmd>" | --url <mcp-url>] [--json] [-o .mcp-budget.json]
 `;
 var CHECK_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "-o",
@@ -1715,6 +1806,7 @@ var CHECK_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--url"
 ]);
 var SNAPSHOT_VALUE_FLAGS = /* @__PURE__ */ new Set(["-o", "--output", "--stdio", "--url"]);
+var BOOLEAN_FLAGS = /* @__PURE__ */ new Set(["--json"]);
 var VALID_FORMATS = /* @__PURE__ */ new Set(["markdown", "json", "sarif", "junit"]);
 var VALID_DIALECTS = new Set(ALL_DIALECTS);
 function normalizeArgv(args) {
@@ -1731,13 +1823,26 @@ function normalizeArgv(args) {
   }
   return out;
 }
+function wantsJsonFromArgv(argv) {
+  const norm = normalizeArgv(argv);
+  for (let i = 0; i < norm.length; i++) {
+    if (norm[i] === "--json") return true;
+    if (norm[i] === "--format" && norm[i + 1] === "json") return true;
+  }
+  return false;
+}
 function parseCommandArgs(rawArgs, allowedValueFlags) {
   const args = normalizeArgv(rawArgs);
   const positional = [];
   const flags = /* @__PURE__ */ new Map();
+  const boolFlags = /* @__PURE__ */ new Set();
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg.startsWith("-")) {
+      if (BOOLEAN_FLAGS.has(arg)) {
+        boolFlags.add(arg);
+        continue;
+      }
       if (!allowedValueFlags.has(arg)) {
         throw new Error(`Unknown or unsupported flag "${arg}". Run with --help for usage.`);
       }
@@ -1749,7 +1854,7 @@ function parseCommandArgs(rawArgs, allowedValueFlags) {
       positional.push(arg);
     }
   }
-  return { positional, flags };
+  return { positional, flags, boolFlags };
 }
 function parseNonNegativeInt(raw, flagName) {
   if (!/^\d+$/.test(raw.trim())) {
@@ -1769,22 +1874,35 @@ function parseNonNegativeFloat(raw, flagName) {
   return n;
 }
 async function runCli(argv) {
+  if (argv.includes("--version") || argv.includes("-v")) {
+    process.stdout.write(`${MCP_SCHEMA_BUDGET_VERSION}
+`);
+    return 0;
+  }
   if (argv.length === 0 || argv.includes("--help") || argv.includes("-h")) {
     process.stdout.write(HELP);
     return 0;
   }
   const cmd = argv[0];
+  const jsonRequested = wantsJsonFromArgv(argv);
   try {
     if (cmd !== "check" && cmd !== "snapshot") {
       throw new Error(`Unknown command "${String(cmd)}". Run with --help for usage.`);
     }
     const allowedFlags = cmd === "check" ? CHECK_VALUE_FLAGS : SNAPSHOT_VALUE_FLAGS;
-    const { positional, flags } = parseCommandArgs(argv.slice(1), allowedFlags);
+    const { positional, flags, boolFlags } = parseCommandArgs(argv.slice(1), allowedFlags);
+    if (positional.length > 1) {
+      throw new Error(`Unexpected extra positional argument "${positional[1]}"`);
+    }
     const stdioCmd = flags.get("--stdio");
     const httpUrl = flags.get("--url");
     const fileTarget = positional[0];
-    if (!fileTarget && !stdioCmd && !httpUrl) {
+    const sourceCount = [Boolean(fileTarget), Boolean(stdioCmd), Boolean(httpUrl)].filter(Boolean).length;
+    if (sourceCount === 0) {
       throw new Error(`${cmd} requires a <tools.json> path, --stdio "<cmd>", or --url "<http-url>"`);
+    }
+    if (sourceCount > 1) {
+      throw new Error(`${cmd} accepts only one input source (<tools.json>, --stdio, or --url)`);
     }
     const target = fileTarget ?? (stdioCmd ? `stdio:${stdioCmd}` : `http:${httpUrl}`);
     const tools = stdioCmd ? await introspectStdioMcpTools(stdioCmd) : httpUrl ? await introspectHttpMcpTools(httpUrl) : extractToolsFromPayload(JSON.parse(await readFile(fileTarget, "utf8")));
@@ -1793,10 +1911,22 @@ async function runCli(argv) {
       const lock = createBudgetLockfile(tools);
       const serialized = JSON.stringify(lock, null, 2) + "\n";
       const dest = outPath ?? ".mcp-budget.json";
-      await mkdir(dirname(dest), { recursive: true });
+      await mkdir(dirname(resolve(dest)), { recursive: true });
       await writeFile(dest, serialized, "utf8");
-      process.stdout.write(`Wrote MCP budget lockfile (${lock.toolCount} tools, ${lock.totalTokens} tokens) -> ${dest}
-`);
+      if (boolFlags.has("--json")) {
+        process.stdout.write(
+          JSON.stringify(
+            { output: resolve(dest), toolCount: lock.toolCount, totalTokens: lock.totalTokens },
+            null,
+            2
+          ) + "\n"
+        );
+      } else {
+        process.stdout.write(
+          `Wrote MCP budget lockfile (${lock.toolCount} tools, ${lock.totalTokens} tokens) -> ${dest}
+`
+        );
+      }
       return 0;
     }
     const policy = {};
@@ -1827,7 +1957,7 @@ async function runCli(argv) {
       }
       policy.targetDialects = parsedDialects;
     }
-    const format = flags.get("--format") ?? "markdown";
+    const format = flags.get("--format") ?? (boolFlags.has("--json") ? "json" : "markdown");
     if (!VALID_FORMATS.has(format)) {
       throw new Error(`Invalid --format "${format}"; expected markdown, json, sarif, or junit`);
     }
@@ -1848,21 +1978,43 @@ async function runCli(argv) {
       rendered = formatMarkdownPrReport(report);
     }
     if (process.env["GITHUB_STEP_SUMMARY"]) {
-      const md = "<!-- vovanmix-oss:mcp-schema-budget -->\n" + formatMarkdownPrReport(report);
-      await writeFile(process.env["GITHUB_STEP_SUMMARY"], md, { encoding: "utf8", flag: "a" });
+      try {
+        const md = "<!-- vovanmix-oss:mcp-schema-budget -->\n" + formatMarkdownPrReport(report);
+        await writeFile(process.env["GITHUB_STEP_SUMMARY"], md, { encoding: "utf8", flag: "a" });
+      } catch {
+      }
     }
     if (outPath) {
-      await mkdir(dirname(outPath), { recursive: true });
+      await mkdir(dirname(resolve(outPath)), { recursive: true });
       await writeFile(outPath, rendered, "utf8");
+      if (boolFlags.has("--json") && format !== "json") {
+        process.stdout.write(
+          JSON.stringify(
+            {
+              passed: report.passed,
+              output: resolve(outPath),
+              format,
+              toolCount: report.toolCount,
+              totalTokens: report.totalTokens
+            },
+            null,
+            2
+          ) + "\n"
+        );
+      }
     } else {
       process.stdout.write(rendered);
     }
     return report.passed ? 0 : 1;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`mcp-schema-budget error: ${msg}
+    if (jsonRequested) {
+      process.stdout.write(JSON.stringify({ passed: false, error: msg }, null, 2) + "\n");
+    } else {
+      process.stderr.write(`mcp-schema-budget error: ${msg}
 `);
-    return 1;
+    }
+    return 2;
   }
 }
 function isDirectCliExecution(metaUrl, argv1) {

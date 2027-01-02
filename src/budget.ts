@@ -9,6 +9,8 @@ import type {
   ToolBudgetDelta,
 } from './types.js';
 
+export const MCP_SCHEMA_BUDGET_VERSION = '0.1.3';
+
 /**
  * Extracts normalized `McpToolDefinition[]` from:
  * - `{ tools: [...] }` (`tools/list` JSON-RPC response or result object)
@@ -44,12 +46,13 @@ export function extractToolsFromPayload(payload: unknown): McpToolDefinition[] {
       inputSchema,
       ...(isObj(entry['outputSchema']) ? { outputSchema: entry['outputSchema'] } : {}),
       ...(isObj(entry['annotations']) ? { annotations: entry['annotations'] } : {}),
+      ...(isObj(entry['_meta']) ? { _meta: entry['_meta'] } : {}),
     };
   });
 }
 
 export function createBudgetLockfile(tools: readonly McpToolDefinition[]): BudgetLockfile {
-  const sorted = [...tools].sort((a, b) => a.name.localeCompare(b.name));
+  const sorted = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const entries: BudgetLockfile['tools'] = Object.create(null) as BudgetLockfile['tools'];
   let totalTokens = 0;
 
@@ -66,7 +69,7 @@ export function createBudgetLockfile(tools: readonly McpToolDefinition[]): Budge
         }),
       );
     } catch (err) {
-      if (err instanceof TypeError) {
+      if (err instanceof TypeError || err instanceof RangeError) {
         measured = {
           name: tool.name,
           nameTokens: 1,
@@ -78,7 +81,7 @@ export function createBudgetLockfile(tools: readonly McpToolDefinition[]): Budge
           propertyCount: 0,
           maxDepth: 0,
         };
-        schemaHash = 'circular-schema-error';
+        schemaHash = err instanceof RangeError ? 'excessive-depth-error' : 'circular-schema-error';
       } else {
         throw err;
       }
@@ -201,10 +204,11 @@ export function checkSchemaBudget(
     try {
       return measureToolTokens(t);
     } catch (err) {
-      if (err instanceof TypeError) {
-        if (!dialectIssues.some((d) => d.toolName === t.name && d.ruleId === 'MSB104')) {
+      if (err instanceof TypeError || err instanceof RangeError) {
+        const ruleId = err instanceof RangeError ? 'MSB105' : 'MSB104';
+        if (!dialectIssues.some((d) => d.toolName === t.name && d.ruleId === ruleId)) {
           dialectIssues.push({
-            ruleId: 'MSB104',
+            ruleId,
             dialect: 'mcp-2026-core',
             severity: 'error',
             toolName: t.name,
@@ -316,6 +320,16 @@ export function checkSchemaBudget(
   };
 }
 
+function escapeMdInline(raw: string): string {
+  return raw
+    .replace(/\r?\n/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\|/g, '\\|')
+    .replace(/`/g, "'");
+}
+
 export function formatMarkdownPrReport(report: BudgetAuditReport): string {
   const statusBadge = report.passed ? 'PASSED' : 'FAILED';
   const lines: string[] = [
@@ -338,18 +352,18 @@ export function formatMarkdownPrReport(report: BudgetAuditReport): string {
   lines.push('|---|---:|---:|---:|---:|---:|');
   for (const t of [...report.tools].sort((a, b) => b.totalTokens - a.totalTokens)) {
     lines.push(
-      `| \`${t.name}\` | ${t.totalTokens} | ${t.inputSchemaTokens + t.outputSchemaTokens} | ${t.descriptionTokens} | ${t.propertyCount} | ${t.maxDepth} |`,
+      `| \`${escapeMdInline(t.name)}\` | ${t.totalTokens} | ${t.inputSchemaTokens + t.outputSchemaTokens} | ${t.descriptionTokens} | ${t.propertyCount} | ${t.maxDepth} |`,
     );
   }
 
   if (report.budgetViolations.length > 0 || report.dialectIssues.length > 0) {
     lines.push('', '### Findings');
     for (const b of report.budgetViolations) {
-      lines.push(`- **[${b.severity.toUpperCase()}] \`${b.ruleId}\`**: ${b.message}`);
+      lines.push(`- **[${b.severity.toUpperCase()}] \`${escapeMdInline(b.ruleId)}\`**: ${escapeMdInline(b.message)}`);
     }
     for (const d of report.dialectIssues) {
       lines.push(
-        `- **[${d.severity.toUpperCase()}] \`${d.ruleId}\` (${d.dialect})** on \`${d.toolName}\` (\`${d.schemaPath}\`): ${d.message}`,
+        `- **[${d.severity.toUpperCase()}] \`${escapeMdInline(d.ruleId)}\` (${d.dialect})** on \`${escapeMdInline(d.toolName)}\` (\`${escapeMdInline(d.schemaPath)}\`): ${escapeMdInline(d.message)}`,
       );
     }
   }
@@ -360,7 +374,7 @@ export function formatMarkdownPrReport(report: BudgetAuditReport): string {
 export function budgetReportToSarif(report: BudgetAuditReport, sourceFile = 'mcp-tools.json'): SarifLog {
   const builder = new SarifBuilder({
     toolName: 'mcp-schema-budget',
-    toolVersion: '0.1.2',
+    toolVersion: MCP_SCHEMA_BUDGET_VERSION,
     informationUri: 'https://github.com/vovanmix-oss/mcp-schema-budget',
   });
 

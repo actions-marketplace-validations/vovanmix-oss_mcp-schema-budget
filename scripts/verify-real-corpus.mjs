@@ -36,7 +36,7 @@ function buildTools(allRequired) {
 const t0 = performance.now();
 // 1. Verify OpenAI Strict catches optional properties omitted from `required`
 const leakyReport = checkSchemaBudget(buildTools(false), {
-  dialects: ['mcp-2026-core', 'anthropic-claude', 'openai-strict', 'google-gemini'],
+  targetDialects: ['mcp-2026-core', 'anthropic-claude', 'openai-strict', 'google-gemini'],
 });
 assert.equal(leakyReport.passed, false);
 assert.ok(leakyReport.dialectIssues.length >= 24);
@@ -44,17 +44,22 @@ assert.ok(leakyReport.dialectIssues.length >= 24);
 // 2. Verify cross-client compliant 24-tool server passes all 4 dialects & lockfile budget
 const cleanTools = buildTools(true);
 const lock = createBudgetLockfile(cleanTools);
-const report = checkSchemaBudget(cleanTools, {
-  baseline: lock,
-  maxTotalTokens: 12_000,
-  maxToolTokens: 600,
-  maxGrowthPercent: 10,
-  dialects: ['mcp-2026-core', 'anthropic-claude', 'openai-strict', 'google-gemini'],
-});
+const report = checkSchemaBudget(
+  cleanTools,
+  {
+    maxTotalTokens: 12_000,
+    maxToolTokens: 600,
+    maxGrowthPercent: 10,
+    targetDialects: ['mcp-2026-core', 'anthropic-claude', 'openai-strict', 'google-gemini'],
+  },
+  lock,
+);
 const elapsed = (performance.now() - t0).toFixed(2);
 assert.equal(report.passed, true);
 assert.equal(report.toolCount, 24);
 assert.equal(report.dialectIssues.length, 0);
+assert.ok(report.diff, 'Expected baseline lockfile diff to be evaluated');
+assert.equal(report.diff.deltaTokens, 0);
 console.log(
   `Audited 24-tool MCP server (${report.totalTokens} prompt tokens) across 4 LLM dialects (caught ${leakyReport.dialectIssues.length} OpenAI-Strict incompatibilities on un-hardened schemas, 0 on compliant schemas) in ${elapsed} ms.`,
 );
