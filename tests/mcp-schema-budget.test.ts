@@ -366,7 +366,7 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
     try {
       const toolsFile = join(dir, 'tools.json');
       await writeFile(toolsFile, JSON.stringify({ tools: [strictTool] }), 'utf8');
-      expect(await runCli(['check', toolsFile, '--baseline', toolsFile])).toBe(1);
+      expect(await runCli(['check', toolsFile, '--baseline', toolsFile])).toBe(2);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -400,9 +400,9 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
       // Flags preceding <tools.json>
       expect(await runCli(['check', '--format', 'json', toolsFile])).toBe(0);
       // Invalid numeric budget flag must fail (not silently become NaN)
-      expect(await runCli(['check', toolsFile, '--max-total', 'notanumber'])).toBe(1);
-      expect(await runCli(['check', toolsFile, '--dialects', 'bogus-dialect'])).toBe(1);
-      expect(await runCli(['check', toolsFile, '--max-totl', '1'])).toBe(1);
+      expect(await runCli(['check', toolsFile, '--max-total', 'notanumber'])).toBe(2);
+      expect(await runCli(['check', toolsFile, '--dialects', 'bogus-dialect'])).toBe(2);
+      expect(await runCli(['check', toolsFile, '--max-totl', '1'])).toBe(2);
       expect(await runCli(['check', toolsFile, '--max-total=1'])).toBe(1);
 
       const symlinkBin = join(dir, 'mcp-schema-budget-bin');

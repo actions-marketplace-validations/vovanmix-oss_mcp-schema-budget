@@ -1,3 +1,4 @@
+import { MAX_SCHEMA_DEPTH } from './tokenizer.js';
 import type { McpToolDefinition } from './types.js';
 
 export type StandardJsonSchemaLike = {
@@ -10,6 +11,15 @@ export type StandardJsonSchemaLike = {
     };
   };
 } & (Record<string, unknown> | ((...args: never[]) => unknown));
+
+function defineSafeProp(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
 
 export function isStandardSchemaV1(schema: unknown): boolean {
   if ((typeof schema !== 'object' && typeof schema !== 'function') || schema === null) return false;
@@ -62,8 +72,11 @@ const OPENAI_STRICT_STRIPPED_CONSTRAINTS = new Set([
 export function normalizeSchemaForOpenAiStrict(schema: Record<string, unknown>): Record<string, unknown> {
   const seen = new WeakMap<object, Record<string, unknown>>();
 
-  const visit = (node: Record<string, unknown>): Record<string, unknown> => {
+  const visit = (node: Record<string, unknown>, depth: number): Record<string, unknown> => {
     if (seen.has(node)) return seen.get(node)!;
+    if (depth > MAX_SCHEMA_DEPTH) {
+      throw new RangeError(`Schema exceeds maximum nesting depth (${MAX_SCHEMA_DEPTH})`);
+    }
     const out: Record<string, unknown> = {};
     seen.set(node, out);
 
@@ -74,16 +87,16 @@ export function normalizeSchemaForOpenAiStrict(schema: Record<string, unknown>):
     }
 
     if (typeof node['$ref'] === 'string') {
-      out['$ref'] = node['$ref'];
-      if ((node['$defs'] || node['definitions'])) {
+      defineSafeProp(out, '$ref', node['$ref']);
+      if (node['$defs'] || node['definitions']) {
         for (const defKey of ['$defs', 'definitions'] as const) {
           const defVal = node[defKey];
           if (isPlainRecord(defVal)) {
             const mappedDefs: Record<string, unknown> = {};
             for (const [dk, dv] of Object.entries(defVal)) {
-              mappedDefs[dk] = isPlainRecord(dv) ? visit(dv) : dv;
+              defineSafeProp(mappedDefs, dk, isPlainRecord(dv) ? visit(dv, depth + 1) : dv);
             }
-            out[defKey] = mappedDefs;
+            defineSafeProp(out, defKey, mappedDefs);
           }
         }
       }
@@ -103,22 +116,29 @@ export function normalizeSchemaForOpenAiStrict(schema: Record<string, unknown>):
       if ((k === '$defs' || k === 'definitions') && isPlainRecord(v)) {
         const mappedDefs: Record<string, unknown> = {};
         for (const [dk, dv] of Object.entries(v)) {
-          mappedDefs[dk] = isPlainRecord(dv) ? visit(dv) : dv;
+          defineSafeProp(mappedDefs, dk, isPlainRecord(dv) ? visit(dv, depth + 1) : dv);
         }
-        out[k] = mappedDefs;
+        defineSafeProp(out, k, mappedDefs);
       } else if ((k === 'items' || k === 'not' || k === 'if' || k === 'then' || k === 'else') && isPlainRecord(v)) {
-        out[k] = visit(v);
+        defineSafeProp(out, k, visit(v, depth + 1));
       } else if ((k === 'anyOf' || k === 'oneOf' || k === 'allOf' || k === 'prefixItems') && Array.isArray(v)) {
-        out[k] = v.map((el) => (isPlainRecord(el) ? visit(el) : el));
+        defineSafeProp(
+          out,
+          k,
+          v.map((el) => (isPlainRecord(el) ? visit(el, depth + 1) : el)),
+        );
       } else if (k !== 'properties' && k !== 'required' && k !== 'additionalProperties') {
-        out[k] = v;
+        defineSafeProp(out, k, v);
       }
     }
 
     if (strippedNotes.length > 0) {
       const constraintSummary = `Constraints: ${strippedNotes.join(', ')}`;
-      const existingDesc = typeof out['description'] === 'string' ? out['description'].trim() : '';
-      out['description'] = existingDesc ? `${existingDesc} (${constraintSummary})` : constraintSummary;
+      const existingDesc =
+        Object.hasOwn(out, 'description') && typeof out['description'] === 'string'
+          ? out['description'].trim()
+          : '';
+      defineSafeProp(out, 'description', existingDesc ? `${existingDesc} (${constraintSummary})` : constraintSummary);
     }
 
     const isObj =
@@ -135,43 +155,43 @@ export function normalizeSchemaForOpenAiStrict(schema: Record<string, unknown>):
       const allKeys = Object.keys(rawProps);
       for (const propKey of allKeys) {
         const rawProp = rawProps[propKey];
-        const visitedProp = isPlainRecord(rawProp) ? visit(rawProp) : {};
-        if (!origReq.has(propKey)) {
-          nextProps[propKey] = makeNullableSchema(visitedProp);
-        } else {
-          nextProps[propKey] = visitedProp;
-        }
+        const visitedProp = isPlainRecord(rawProp) ? visit(rawProp, depth + 1) : {};
+        defineSafeProp(
+          nextProps,
+          propKey,
+          !origReq.has(propKey) ? makeNullableSchema(visitedProp) : visitedProp,
+        );
       }
-      out['properties'] = nextProps;
-      out['required'] = allKeys;
-      out['additionalProperties'] = false;
+      defineSafeProp(out, 'properties', nextProps);
+      defineSafeProp(out, 'required', allKeys);
+      defineSafeProp(out, 'additionalProperties', false);
     }
 
     return out;
   };
 
-  return visit(schema);
+  return visit(schema, 1);
 }
 
 function makeNullableSchema(prop: Record<string, unknown>): Record<string, unknown> {
-  if (typeof prop['$ref'] === 'string') {
+  if (Object.hasOwn(prop, '$ref') && typeof prop['$ref'] === 'string') {
     return { anyOf: [prop, { type: 'null' }] };
   }
   if (Object.hasOwn(prop, 'const')) {
     return prop['const'] === null ? prop : { anyOf: [prop, { type: 'null' }] };
   }
   const withNullableEnum =
-    Array.isArray(prop['enum']) && !prop['enum'].includes(null)
+    Object.hasOwn(prop, 'enum') && Array.isArray(prop['enum']) && !prop['enum'].includes(null)
       ? { ...prop, enum: [...prop['enum'], null] }
       : prop;
-  const t = withNullableEnum['type'];
+  const t = Object.hasOwn(withNullableEnum, 'type') ? withNullableEnum['type'] : undefined;
   if (typeof t === 'string') {
     return t === 'null' ? withNullableEnum : { ...withNullableEnum, type: [t, 'null'] };
   }
   if (Array.isArray(t)) {
     return t.includes('null') ? withNullableEnum : { ...withNullableEnum, type: [...t, 'null'] };
   }
-  if (Array.isArray(withNullableEnum['anyOf'])) {
+  if (Object.hasOwn(withNullableEnum, 'anyOf') && Array.isArray(withNullableEnum['anyOf'])) {
     const hasNull = withNullableEnum['anyOf'].some((b) => isPlainRecord(b) && b['type'] === 'null');
     return hasNull
       ? withNullableEnum

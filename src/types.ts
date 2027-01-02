@@ -12,6 +12,7 @@ export interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
   annotations?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
 }
 
 export type DialectSeverity = 'error' | 'warning';
